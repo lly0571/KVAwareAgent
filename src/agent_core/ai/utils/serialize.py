@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import deque
 from typing import Any
 
 from agent_core.ai.errors import ConfigError
@@ -116,39 +117,44 @@ def serialize_message(message: Any) -> dict[str, Any]:
 
 
 def validate_history(messages: list[Any]) -> None:
-    """Check that every tool result directly follows its tool call.
+    """Check that each tool batch has unique IDs and results in call order.
 
     Args:
         messages: Conversation history.
 
     Raises:
-        ConfigError: If a tool result has no matching pending call or a
-            pending call is left without a result before the next turn.
+        ConfigError: If calls have duplicate IDs within a batch or results
+            are missing, unexpected or out of order.
     """
-    pending: dict[str, str] = {}
+    pending: deque[str] = deque()
     for index, message in enumerate(messages):
-        if isinstance(message, AssistantMessage):
-            if pending:
-                raise ConfigError(
-                    f"Message {index}: assistant message arrives while tool "
-                    f"results {sorted(pending)!r} are still missing"
-                )
-            pending = {call.id: call.name for call in message.tool_calls}
-        elif isinstance(message, ToolResultMessage):
-            if message.tool_call_id not in pending:
+        if isinstance(message, ToolResultMessage):
+            if not pending:
                 raise ConfigError(
                     f"Message {index}: tool result {message.tool_call_id!r} "
                     "has no matching tool call"
                 )
-            del pending[message.tool_call_id]
-        else:
-            if pending:
+            expected = pending.popleft()
+            if message.tool_call_id != expected:
                 raise ConfigError(
-                    f"Message {index}: tool results {sorted(pending)!r} are "
-                    "still missing"
+                    f"Message {index}: expected tool result {expected!r}, "
+                    f"got {message.tool_call_id!r}"
                 )
+        elif pending:
+            raise ConfigError(
+                f"Message {index}: tool results {list(pending)!r} are still missing"
+            )
+        elif isinstance(message, AssistantMessage):
+            seen: set[str] = set()
+            for call in message.tool_calls:
+                if call.id in seen:
+                    raise ConfigError(
+                        f"Message {index}: duplicate tool call ID {call.id!r}"
+                    )
+                seen.add(call.id)
+                pending.append(call.id)
     if pending:
-        raise ConfigError(f"Tool results {sorted(pending)!r} are still missing")
+        raise ConfigError(f"Tool results {list(pending)!r} are still missing")
 
 
 def serialize_context(

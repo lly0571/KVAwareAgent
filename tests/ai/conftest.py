@@ -9,7 +9,7 @@ bodies the handler saw so tests can snapshot them.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 import httpx
@@ -21,6 +21,7 @@ from agent_core.ai.providers.openai_compatible import OpenAICompatibleProvider
 from agent_core.ai.types import RetryPolicy
 
 Handler = Callable[[httpx.Request], httpx.Response]
+AsyncHandler = Callable[[httpx.Request], Coroutine[None, None, httpx.Response]]
 
 
 def sse(*chunks: dict[str, Any], done: bool = True) -> bytes:
@@ -140,7 +141,7 @@ class RequestRecorder:
 
 
 def make_provider(
-    handler: Handler,
+    handler: Handler | AsyncHandler,
     *,
     retry: RetryPolicy | None = None,
     timeout: float = 600.0,

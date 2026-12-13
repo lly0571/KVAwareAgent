@@ -11,7 +11,15 @@ from agent_core.ai.api.openai_completions import (
     OpenAICompletionsAdapter,
     build_request_body,
 )
-from agent_core.ai.errors import APIStatusError, ConfigError
+from agent_core.ai.errors import (
+    APIStatusError,
+    APITimeoutError,
+    ConfigError,
+    ProtocolError,
+    RateLimitError,
+    ServiceRefusalError,
+    StreamInterruptedError,
+)
 from agent_core.ai.events import (
     StreamDone,
     StreamError,
@@ -50,6 +58,7 @@ from tests.ai.conftest import (
 
 ADAPTER = OpenAICompletionsAdapter()
 FAST_RETRY = RetryPolicy(max_retries=2, base_delay=0.1, jitter=0.0)
+OK_BODY = sse(delta_chunk(content="ok"), delta_chunk(finish_reason="stop"))
 
 
 def ok_handler(body: bytes):
@@ -243,8 +252,55 @@ async def test_truncated_tool_call_reports_parse_error() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. Tail-only usage
+# 4. Stream termination and tail-only usage
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("done", [False, True])
+async def test_missing_finish_reason_keeps_partial_message(done: bool) -> None:
+    body = sse(
+        delta_chunk(reasoning="thinking"),
+        delta_chunk(content="partial"),
+        usage_chunk(full_usage(prompt_tokens=7)),
+        done=done,
+    )
+    recorder = RequestRecorder()
+    provider = make_provider(recorder.handler_for([ok_handler(body)]))
+    events = await collect(ADAPTER, provider, make_entry(), Context(), RequestOptions())
+    await provider.close()
+
+    assert len(recorder.bodies) == 1
+    assert not any(isinstance(e, StreamDone) for e in events)
+    error = events[-1]
+    assert isinstance(error, StreamError)
+    assert isinstance(error.error, StreamInterruptedError)
+    partial = error.error.partial_message
+    assert partial is not None and partial.stop_reason is None
+    assert partial.thinking == "thinking" and partial.content == "partial"
+    assert partial.usage is not None and partial.usage.input_tokens == 7
+
+
+@pytest.mark.parametrize("reason", [None, "error"])
+async def test_abnormal_finish_never_finalizes_tool(reason: str | None) -> None:
+    call = {
+        "index": 0,
+        "id": "call_a",
+        "function": {"name": "alpha", "arguments": "{}"},
+    }
+    body = sse(delta_chunk(tool_calls=[call], finish_reason=reason), done=False)
+    provider = make_provider(ok_handler(body))
+    events = await collect(ADAPTER, provider, make_entry(), Context(), RequestOptions())
+    await provider.close()
+
+    assert not any(isinstance(e, (ToolCallEnd, StreamDone)) for e in events)
+    error = events[-1]
+    assert isinstance(error, StreamError)
+    assert isinstance(
+        error.error, StreamInterruptedError if reason is None else ProtocolError
+    )
+    partial = error.error.partial_message
+    assert partial is not None and partial.stop_reason is None
+    assert partial.tool_calls[0].raw_arguments == "{}"
 
 
 async def test_tail_only_usage_merges_and_reasoning_not_added() -> None:
@@ -322,7 +378,7 @@ def qwen_entry(default: str = "on"):
 async def test_reasoning_default_on_uses_qwen_sampling() -> None:
     recorder = RequestRecorder()
     provider = make_provider(
-        recorder.handler_for([ok_handler(sse(delta_chunk(content="ok")))]),
+        recorder.handler_for([ok_handler(OK_BODY)]),
     )
     await collect(
         ADAPTER,
@@ -342,7 +398,7 @@ async def test_reasoning_default_on_uses_qwen_sampling() -> None:
 async def test_reasoning_per_call_off() -> None:
     recorder = RequestRecorder()
     provider = make_provider(
-        recorder.handler_for([ok_handler(sse(delta_chunk(content="ok")))]),
+        recorder.handler_for([ok_handler(OK_BODY)]),
     )
     await collect(
         ADAPTER,
@@ -362,7 +418,7 @@ async def test_reasoning_per_call_off() -> None:
 async def test_reasoning_per_call_zero_temperature_preserved() -> None:
     recorder = RequestRecorder()
     provider = make_provider(
-        recorder.handler_for([ok_handler(sse(delta_chunk(content="ok")))]),
+        recorder.handler_for([ok_handler(OK_BODY)]),
     )
     await collect(
         ADAPTER,
@@ -459,7 +515,7 @@ async def test_reasoning_deltas_in_reasoning_content_field() -> None:
 async def test_model_extra_body_merged() -> None:
     recorder = RequestRecorder()
     provider = make_provider(
-        recorder.handler_for([ok_handler(sse(delta_chunk(content="ok")))]),
+        recorder.handler_for([ok_handler(OK_BODY)]),
     )
     await collect(
         ADAPTER,
@@ -489,7 +545,7 @@ async def test_extra_body_conflicting_managed_field_raises() -> None:
 async def test_extra_body_equal_managed_value_passes() -> None:
     recorder = RequestRecorder()
     provider = make_provider(
-        recorder.handler_for([ok_handler(sse(delta_chunk(content="ok")))]),
+        recorder.handler_for([ok_handler(OK_BODY)]),
     )
     await collect(
         ADAPTER,
@@ -545,7 +601,7 @@ async def test_retry_after_429_then_success() -> None:
         recorder.handler_for(
             [
                 status_handler(429, headers={"retry-after": "1"}),
-                ok_handler(sse(delta_chunk(content="ok"))),
+                ok_handler(OK_BODY),
             ]
         ),
         retry=FAST_RETRY,
@@ -568,9 +624,7 @@ async def test_retry_503_then_success() -> None:
     sleep = RecordingSleep()
     recorder = RequestRecorder()
     provider = make_provider(
-        recorder.handler_for(
-            [status_handler(503), ok_handler(sse(delta_chunk(content="ok")))]
-        ),
+        recorder.handler_for([status_handler(503), ok_handler(OK_BODY)]),
         retry=FAST_RETRY,
         sleep=sleep,
     )
@@ -591,9 +645,7 @@ async def test_retry_connection_error_then_success() -> None:
     sleep = RecordingSleep()
     recorder = RequestRecorder()
     provider = make_provider(
-        recorder.handler_for(
-            [connect_error_handler, ok_handler(sse(delta_chunk(content="ok")))]
-        ),
+        recorder.handler_for([connect_error_handler, ok_handler(OK_BODY)]),
         retry=FAST_RETRY,
         sleep=sleep,
     )
@@ -680,6 +732,87 @@ async def test_no_replay_after_text_delta() -> None:
     await provider.close()
 
 
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        b"data: {broken\n\n",
+        b"data: \xff\n\n",
+        sse({"choices": [{"index": 0, "delta": None}]}),
+        sse({"choices": [None]}),
+        sse({"choices": "bad"}),
+        sse(delta_chunk(tool_calls=[{"index": 0, "function": {"arguments": {}}}])),
+    ],
+)
+async def test_malformed_sse_preserves_partial_message(invalid: bytes) -> None:
+    async def body():
+        yield sse(delta_chunk(content="partial"), done=False)
+        yield invalid
+
+    response = httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=body()
+    )
+    assert not response.is_closed
+    provider = make_provider(lambda _: response)
+    events = await collect(ADAPTER, provider, make_entry(), Context(), RequestOptions())
+    assert response.is_closed
+    await provider.close()
+    assert [type(e) for e in events if isinstance(e, (StreamDone, StreamError))] == [
+        StreamError
+    ]
+    last = events[-1]
+    assert isinstance(last, StreamError) and last.attempts == 1
+    assert isinstance(last.error, ProtocolError) and not last.error.retryable
+    assert last.error.partial_message is not None
+    assert last.error.partial_message.content == "partial"
+
+
+@pytest.mark.parametrize(
+    "detail, expected, status",
+    [
+        ({"code": 400}, APIStatusError, 400),
+        ({"code": "400"}, APIStatusError, 400),
+        ({"type": "invalid_request_error"}, APIStatusError, 400),
+        ({"code": "unsupported_option"}, ServiceRefusalError, None),
+    ],
+)
+async def test_sse_refusal_is_not_retried(detail, expected, status) -> None:
+    sleep = RecordingSleep()
+    recorder = RequestRecorder()
+    body = sse({"error": {"message": "bad request", **detail}})
+    provider = make_provider(recorder.handler_for([ok_handler(body)]), sleep=sleep)
+    events = await collect(ADAPTER, provider, make_entry(), Context(), RequestOptions())
+    await provider.close()
+    last = events[-1]
+    assert isinstance(last, StreamError) and isinstance(last.error, expected)
+    assert last.error.status_code == status and not last.error.retryable
+    assert "bad request" in last.error.message
+    assert len(recorder.bodies) == 1 and not sleep.calls
+
+
+@pytest.mark.parametrize("detail", [{"status_code": 429}, {"type": "rate_limit_error"}])
+async def test_sse_transient_status_obeys_replay_boundary(detail) -> None:
+    error = {"error": {"message": "busy", **detail}}
+    recorder = RequestRecorder()
+    sleep = RecordingSleep()
+    provider = make_provider(
+        recorder.handler_for(
+            [
+                ok_handler(sse(error)),
+                ok_handler(sse(delta_chunk(content="partial"), error)),
+            ]
+        ),
+        sleep=sleep,
+    )
+    events = await collect(ADAPTER, provider, make_entry(), Context(), RequestOptions())
+    await provider.close()
+    last = events[-1]
+    assert isinstance(last, StreamError) and last.attempts == 2
+    assert isinstance(last.error, RateLimitError)
+    assert last.error.partial_message is not None
+    assert last.error.partial_message.content == "partial"
+    assert len(sleep.calls) == 1 and len(recorder.bodies) == 2
+
+
 async def test_deadline_respected_on_retry_after() -> None:
     sleep = RecordingSleep()
     provider = make_provider(
@@ -702,8 +835,94 @@ async def test_deadline_respected_on_retry_after() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 8. Cancellation
+# 8. Deadline and cancellation
 # ---------------------------------------------------------------------------
+
+
+async def test_deadline_during_request_creation() -> None:
+    async def slow_handler(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.5)
+        return sse_response(OK_BODY)
+
+    provider = make_provider(slow_handler)
+    events = await collect(
+        ADAPTER, provider, make_entry(), Context(), RequestOptions(timeout=0.1)
+    )
+    await provider.close()
+    assert len(events) == 1
+    error = events[0]
+    assert isinstance(error, StreamError) and error.attempts == 1
+    assert isinstance(error.error, APITimeoutError)
+
+
+async def test_deadline_during_continuous_output_closes_response() -> None:
+    async def slow_body():
+        for _ in range(12):
+            yield sse(delta_chunk(content="a"), done=False)
+            await asyncio.sleep(0.05)
+        yield sse(delta_chunk(finish_reason="stop"))
+
+    response = httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=slow_body()
+    )
+    recorder = RequestRecorder()
+    provider = make_provider(
+        recorder.handler_for([lambda request: response]), timeout=0.3
+    )
+    events = await collect(ADAPTER, provider, make_entry(), Context(), RequestOptions())
+    assert response.is_closed
+    await provider.close()
+    assert len(recorder.bodies) == 1
+    error = events[-1]
+    assert isinstance(error, StreamError) and error.attempts == 1
+    assert isinstance(error.error, APITimeoutError)
+    partial = error.error.partial_message
+    assert partial is not None and partial.stop_reason is None
+    assert partial.content and partial.content == "".join(
+        e.text for e in events if isinstance(e, TextDelta)
+    )
+
+
+async def test_deadline_does_not_cancel_consumer_between_reads() -> None:
+    provider = make_provider(ok_handler(OK_BODY))
+    events = []
+    async for event in ADAPTER.stream(
+        provider, make_entry(), Context(), RequestOptions(timeout=0.3)
+    ):
+        events.append(event)
+        if isinstance(event, TextDelta):
+            await asyncio.sleep(0.35)
+
+    await provider.close()
+    error = events[-1]
+    assert isinstance(error, StreamError)
+    assert isinstance(error.error, APITimeoutError)
+    assert error.error.partial_message is not None
+    assert error.error.partial_message.content == "ok"
+
+
+async def test_deadline_interrupts_retry_wait() -> None:
+    waits = []
+
+    async def slow_sleep(delay: float) -> None:
+        waits.append(delay)
+        await asyncio.sleep(0.5)
+        pytest.fail("Retry wait outlived the request deadline")
+
+    recorder = RequestRecorder()
+    provider = make_provider(
+        recorder.handler_for([status_handler(503), ok_handler(OK_BODY)]),
+        retry=FAST_RETRY,
+        sleep=slow_sleep,
+    )
+    events = await collect(
+        ADAPTER, provider, make_entry(), Context(), RequestOptions(timeout=0.3)
+    )
+    await provider.close()
+    assert waits == [FAST_RETRY.base_delay] and len(recorder.bodies) == 1
+    error = events[-1]
+    assert isinstance(error, StreamError) and error.attempts == 1
+    assert isinstance(error.error, APITimeoutError)
 
 
 async def test_cancellation_propagates_and_closes_stream() -> None:
@@ -765,6 +984,55 @@ async def test_tools_without_support_raises_before_request() -> None:
     await provider.close()
 
 
+@pytest.mark.parametrize(
+    "call_ids, result_ids",
+    [
+        (["a", "a"], ["a"]),
+        (["a", "b"], ["b", "a"]),
+        (["a", "b"], ["a", "a"]),
+        (["a", "b"], ["a"]),
+    ],
+)
+async def test_invalid_tool_batch_rejected_before_request(call_ids, result_ids):
+    recorder = RequestRecorder()
+    provider = make_provider(recorder.handler_for([ok_handler(OK_BODY)]))
+    context = Context(
+        messages=[
+            AssistantMessage(
+                tool_calls=[ToolCall(id=key, name="tool") for key in call_ids]
+            ),
+            *[
+                ToolResultMessage(tool_call_id=key, tool_name="tool", content="ok")
+                for key in result_ids
+            ],
+        ]
+    )
+    with pytest.raises(ConfigError):
+        ADAPTER.stream(provider, make_entry(), context, RequestOptions())
+    assert not recorder.bodies
+    await provider.close()
+
+
+def test_tool_results_follow_batch_order_across_turns() -> None:
+    context = Context()
+    for ids in (["b", "a"], ["a"]):
+        context.messages.append(
+            AssistantMessage(tool_calls=[ToolCall(id=key, name="tool") for key in ids])
+        )
+        context.messages.extend(
+            ToolResultMessage(tool_call_id=key, tool_name="tool", content="ok")
+            for key in ids
+        )
+    config = make_entry().config
+    assert isinstance(config, ChatModelConfig)
+    body = build_request_body(config, context, RequestOptions())
+    assert [m["tool_call_id"] for m in body["messages"] if m["role"] == "tool"] == [
+        "b",
+        "a",
+        "a",
+    ]
+
+
 async def test_orphan_tool_result_raises() -> None:
     recorder = RequestRecorder()
     provider = make_provider(recorder.handler_for([ok_handler(sse())]))
@@ -787,7 +1055,7 @@ async def test_orphan_tool_result_raises() -> None:
 async def test_concurrent_requests_keep_own_settings() -> None:
     recorder = RequestRecorder()
     provider = make_provider(
-        recorder.handler_for([ok_handler(sse(delta_chunk(content="ok")))]),
+        recorder.handler_for([ok_handler(OK_BODY)]),
     )
     entry_a = make_entry(temperature=0.1)
     entry_b = make_entry(temperature=0.9)

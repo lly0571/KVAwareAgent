@@ -5,6 +5,7 @@ Only this module and the two adapters touch ``openai`` types.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 import openai
@@ -14,6 +15,7 @@ from agent_core.ai.errors import (
     APIConnectionError,
     APITimeoutError,
     ProtocolError,
+    ServiceRefusalError,
 )
 from agent_core.ai.transport.http import (
     error_for_status,
@@ -22,6 +24,36 @@ from agent_core.ai.transport.http import (
 )
 
 __all__ = ["map_openai_error", "usage_from_openai"]
+
+
+_ERROR_STATUSES = {
+    "invalid_request_error": 400,
+    "authentication_error": 401,
+    "permission_denied_error": 403,
+    "not_found_error": 404,
+    "rate_limit_error": 429,
+    "rate_limit_exceeded": 429,
+    "server_error": 500,
+    "internal_server_error": 500,
+    "service_unavailable": 503,
+}
+
+
+def _stream_error_status(body: object) -> int | None:
+    """Resolve explicit HTTP codes before falling back to named SSE errors."""
+    if not isinstance(body, Mapping):
+        return None
+    for key in ("status_code", "status", "code"):
+        value = body.get(key)
+        if isinstance(value, str) and len(value) == 3 and value.isdecimal():
+            value = int(value)
+        if isinstance(value, int) and 400 <= value <= 599:
+            return value
+    for key in ("code", "type"):
+        value = body.get(key)
+        if isinstance(value, str) and value in _ERROR_STATUSES:
+            return _ERROR_STATUSES[value]
+    return None
 
 
 def map_openai_error(exc: openai.APIError) -> AIError:
@@ -34,8 +66,8 @@ def map_openai_error(exc: openai.APIError) -> AIError:
         exc: The SDK exception.
 
     Returns:
-        ``APITimeoutError``, ``APIConnectionError`` or the status-specific
-        error for ``APIStatusError``.
+        A transport, protocol or service error. Unknown service errors
+        are not retried automatically.
     """
     request_id = getattr(exc, "request_id", None)
     if isinstance(exc, openai.APITimeoutError):
@@ -60,13 +92,13 @@ def map_openai_error(exc: openai.APIError) -> AIError:
         return APIConnectionError(
             f"Connection failed: {exc}", request_id=request_id, cause=exc
         )
-    if isinstance(exc, openai.OpenAIError):
-        return APIConnectionError(
-            f"OpenAI SDK error: {exc}", request_id=request_id, cause=exc
-        )
-    return ProtocolError(
-        f"Unexpected SDK error: {exc!r}", request_id=request_id, cause=exc
-    )
+    if isinstance(exc, openai.APIResponseValidationError):
+        return ProtocolError(str(exc), request_id=request_id, cause=exc)
+    # An error event inside a successful SSE response raises plain APIError.
+    status = _stream_error_status(exc.body)
+    if status is not None:
+        return error_for_status(status, str(exc), request_id=request_id, cause=exc)
+    return ServiceRefusalError(str(exc), request_id=request_id, cause=exc)
 
 
 def usage_from_openai(usage: Any) -> dict[str, Any]:

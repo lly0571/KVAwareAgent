@@ -113,7 +113,7 @@ class APIConnectionError(AIError):
 
 
 class APITimeoutError(AIError):
-    """The request exceeded its deadline before any output was delivered."""
+    """The request timed out, possibly after delivering partial output."""
 
     default_retryable = True
 

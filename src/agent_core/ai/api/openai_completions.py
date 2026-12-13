@@ -17,7 +17,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
-import time
 import uuid
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field, replace
@@ -25,6 +24,12 @@ from typing import Any, cast
 
 import httpx
 import openai
+from openai.types.chat.chat_completion_chunk import (
+    ChatCompletionChunk,
+    ChoiceDelta,
+    ChoiceDeltaToolCall,
+    ChoiceDeltaToolCallFunction,
+)
 
 from agent_core.ai.api.openai_common import map_openai_error, usage_from_openai
 from agent_core.ai.compat import (
@@ -38,6 +43,7 @@ from agent_core.ai.errors import (
     APITimeoutError,
     ConfigError,
     ProtocolError,
+    StreamInterruptedError,
 )
 from agent_core.ai.events import (
     StreamDone,
@@ -295,7 +301,6 @@ class _ToolCallState:
 class _AttemptState:
     """Everything received from one attempt, used for events and partials."""
 
-    saw_chunk: bool = False
     content: list[str] = field(default_factory=list)
     thinking: list[str] = field(default_factory=list)
     text_started: bool = False
@@ -306,6 +311,51 @@ class _AttemptState:
     usage: Usage | None = None
     response_id: str | None = None
     stop_reason: StopReason | None = None
+
+
+async def _next_chunk(
+    chunks: AsyncIterator[ChatCompletionChunk], reasoning_fields: tuple[str, ...]
+) -> ChatCompletionChunk | None:
+    """Decode one SSE event and validate fields before mutating stream state."""
+    try:
+        chunk = await anext(chunks)
+    except StopAsyncIteration:
+        return None
+    except (ValueError, httpx.DecodingError) as exc:
+        raise ProtocolError("Invalid SSE payload", cause=exc) from exc
+
+    # SDK models are constructed permissively, even for required fields.
+    if not isinstance(getattr(chunk, "choices", None), list):
+        raise ProtocolError("Chat chunk must contain a choices list")
+    if not chunk.choices:
+        return chunk
+    choice = chunk.choices[0]
+    delta = getattr(choice, "delta", None)
+    if not isinstance(delta, ChoiceDelta):
+        raise ProtocolError("Chat choice must contain a delta object")
+    if choice.finish_reason is not None and not isinstance(choice.finish_reason, str):
+        raise ProtocolError("Invalid finish_reason")
+    for field_name in ("content", *reasoning_fields):
+        value = getattr(delta, field_name, None)
+        if value is not None and not isinstance(value, str):
+            raise ProtocolError(f"Invalid delta.{field_name}")
+    if delta.tool_calls is not None and not isinstance(delta.tool_calls, list):
+        raise ProtocolError("Invalid delta.tool_calls")
+    for call in delta.tool_calls or ():
+        if not isinstance(call, ChoiceDeltaToolCall):
+            raise ProtocolError("Invalid tool call delta")
+        index = getattr(call, "index", None)
+        if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+            raise ProtocolError("Invalid tool call index")
+        if call.id is not None and not isinstance(call.id, str):
+            raise ProtocolError("Invalid tool call ID")
+        if call.function is not None:
+            if not isinstance(call.function, ChoiceDeltaToolCallFunction):
+                raise ProtocolError("Invalid tool call function")
+            for value in (call.function.name, call.function.arguments):
+                if value is not None and not isinstance(value, str):
+                    raise ProtocolError("Invalid tool call name or arguments")
+    return chunk
 
 
 def _parse_arguments(raw: str) -> tuple[dict[str, Any], str | None]:
@@ -400,13 +450,14 @@ class OpenAICompletionsAdapter:
         options: RequestOptions,
     ) -> AsyncIterator[StreamEvent]:
         """Run the request with retries and yield stream events."""
-        total = options.timeout or provider.timeout
-        deadline = time.monotonic() + total
+        now = asyncio.get_running_loop().time
+        started = now()
+        total = provider.timeout if options.timeout is None else options.timeout
+        deadline = started + total
         policy = options.retry or provider.retry
-        executor = RetryExecutor(policy, sleep=provider.sleep or asyncio.sleep)
         sleep = provider.sleep or asyncio.sleep
+        executor = RetryExecutor(policy, sleep=sleep, now=now)
         reasoning_fields = _reasoning_fields(config)
-        started = time.monotonic()
 
         typed = {key: value for key, value in body.items() if key in _TYPED_PARAMS}
         extra = {key: value for key, value in body.items() if key not in _TYPED_PARAMS}
@@ -415,38 +466,35 @@ class OpenAICompletionsAdapter:
         has_output = False
         while True:
             attempt_id = uuid.uuid4().hex
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                error = APITimeoutError(
-                    f"Request deadline exceeded before attempt {attempt + 1}"
-                )
-                yield StreamError(attempt_id, error, attempts=attempt + 1)
-                return
-            try:
-                stream = await provider.client.chat.completions.create(
-                    **typed,
-                    extra_body=extra or None,
-                    timeout=max(remaining, 0.001),
-                )
-            except (openai.APIError, httpx.HTTPError) as exc:
-                error = self._map_error(exc)
-                decision = executor.decide(attempt, error, deadline=deadline)
-                if decision.delay is not None and not has_output:
-                    await sleep(decision.delay)
-                    attempt = decision.next_attempt
-                    continue
-                error.partial_message = _partial_message(
-                    _AttemptState(), (time.monotonic() - started) * 1000
-                )
-                yield StreamError(attempt_id, error, attempts=attempt + 1)
-                return
-
-            yield StreamStart(attempt_id, None, config.model)
             state = _AttemptState()
+            stream = None
+            error: AIError | None = None
             try:
-                async for chunk in stream:
-                    state.saw_chunk = True
-                    if chunk.id:
+                remaining = deadline - now()
+                if remaining <= 0:
+                    raise TimeoutError
+                async with asyncio.timeout_at(deadline):
+                    stream = await provider.client.chat.completions.create(
+                        **typed,
+                        extra_body=extra or None,
+                        timeout=remaining,
+                    )
+                if now() >= deadline:
+                    raise TimeoutError
+                yield StreamStart(attempt_id, None, config.model)
+                chunks = aiter(stream)
+                while True:
+                    # A timeout spanning yield would cancel the consumer's work.
+                    # Buffered reads may also finish without yielding to the loop.
+                    if now() >= deadline:
+                        raise TimeoutError
+                    async with asyncio.timeout_at(deadline):
+                        chunk = await _next_chunk(chunks, reasoning_fields)
+                    if now() >= deadline:
+                        raise TimeoutError
+                    if chunk is None:
+                        break
+                    if getattr(chunk, "id", None):
                         state.response_id = chunk.id
                     if chunk.usage is not None:
                         state.usage = merge_usage(
@@ -457,10 +505,6 @@ class OpenAICompletionsAdapter:
                         continue
                     choice = chunk.choices[0]
                     delta = choice.delta
-                    if choice.finish_reason:
-                        state.stop_reason = _FINISH_REASONS.get(
-                            choice.finish_reason, "stop"
-                        )
                     for name in reasoning_fields:
                         text = getattr(delta, name, None)
                         if isinstance(text, str) and text:
@@ -508,25 +552,40 @@ class OpenAICompletionsAdapter:
                                 call.raw.append(fragment)
                                 has_output = True
                                 yield ToolCallDelta(attempt_id, index, fragment)
+                    if choice.finish_reason is not None:
+                        state.stop_reason = _FINISH_REASONS.get(choice.finish_reason)
+                        if state.stop_reason is None:
+                            error = ProtocolError(
+                                f"Unknown finish_reason: {choice.finish_reason!r}"
+                            )
+                            break
+            except TimeoutError as exc:
+                error = APITimeoutError("Chat request deadline exceeded", cause=exc)
+            except ProtocolError as exc:
+                error = exc
             except (openai.APIError, httpx.HTTPError) as exc:
                 error = self._map_error(exc)
+            finally:
+                if stream is not None:
+                    await stream.close()
+
+            if error is None and state.stop_reason is None:
+                error = StreamInterruptedError("Stream ended without finish_reason")
+            if error is not None:
                 decision = executor.decide(attempt, error, deadline=deadline)
                 if decision.delay is not None and not has_output:
-                    await sleep(decision.delay)
-                    attempt = decision.next_attempt
-                    continue
+                    try:
+                        async with asyncio.timeout_at(deadline):
+                            await sleep(decision.delay)
+                    except TimeoutError as exc:
+                        error = APITimeoutError(
+                            "Chat retry deadline exceeded", cause=exc
+                        )
+                    else:
+                        attempt = decision.next_attempt
+                        continue
                 error.partial_message = _partial_message(
-                    state, (time.monotonic() - started) * 1000
-                )
-                yield StreamError(attempt_id, error, attempts=attempt + 1)
-                return
-            finally:
-                await stream.close()
-
-            if not state.saw_chunk:
-                error = ProtocolError("Stream ended without any chunk")
-                error.partial_message = _partial_message(
-                    state, (time.monotonic() - started) * 1000
+                    state, (now() - started) * 1000
                 )
                 yield StreamError(attempt_id, error, attempts=attempt + 1)
                 return
@@ -543,7 +602,7 @@ class OpenAICompletionsAdapter:
                         f"Tool call {index} is missing its id or name"
                     )
                     error.partial_message = _partial_message(
-                        state, (time.monotonic() - started) * 1000
+                        state, (now() - started) * 1000
                     )
                     yield StreamError(attempt_id, error, attempts=attempt + 1)
                     return
@@ -562,13 +621,13 @@ class OpenAICompletionsAdapter:
                 )
             usage = replace(
                 state.usage or Usage(),
-                duration_ms=(time.monotonic() - started) * 1000,
+                duration_ms=(now() - started) * 1000,
             )
             message = AssistantMessage(
                 content="".join(state.content),
                 tool_calls=_tool_calls_from(state),
                 thinking="".join(state.thinking) or None,
-                stop_reason=state.stop_reason or "stop",
+                stop_reason=state.stop_reason,
                 usage=usage,
                 response_id=state.response_id,
             )
