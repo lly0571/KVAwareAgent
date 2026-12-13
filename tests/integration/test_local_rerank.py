@@ -11,7 +11,7 @@ from agent_core.ai import ModelRef
 
 pytestmark = pytest.mark.integration
 
-RERANK = ModelRef("local-rerank", "news")
+RERANK = ModelRef("local-rerank", "ranker")
 
 DOCUMENTS = [
     "据中央气象台网站消息，预计10月22日08时至23日08时，受较强冷空气影响，东北地区、黄淮南部等地部分地区平均气温将下降4～6℃。",
@@ -22,7 +22,7 @@ DOCUMENTS = [
 
 
 @pytest.mark.asyncio
-async def test_chinese_news_ranking_maps_to_original_indices(client, require):
+async def test_chinese_ranking_maps_to_original_indices(client, require):
     require("rerank")
     result = await client.rerank(RERANK, "台风带来的降雨影响", DOCUMENTS, top_k=2)
     assert len(result.results) == 2

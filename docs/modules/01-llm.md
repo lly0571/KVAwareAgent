@@ -63,7 +63,7 @@ providers:
     type: openai-compatible
     base_url: http://localhost:8001/v1
     models:
-      news-encoder:
+      encoder:
         model: embedding-local
         api: openai-embeddings
         dimensions: 1024
@@ -86,7 +86,7 @@ providers:
 | `faux-chat / faux-embedding / faux-rerank / faux-decision` | 同名能力 | 对应配置类型 | 离线测试替身 |
 | `openai-responses` | Chat | `ChatModelConfig` | 后续 |
 
-例如，对 `ModelRef("retrieval", "news-encoder")` 调用 `complete()` 会在发请求前报错，因为该配置提供 Embedding 能力。若同一个后端模型可通过不同协议调用，可分别配置多个 `model_id`，共用同一个 `model` 值。
+例如，对 `ModelRef("retrieval", "encoder")` 调用 `complete()` 会在发请求前报错，因为该配置提供 Embedding 能力。若同一个后端模型可通过不同协议调用，可分别配置多个 `model_id`，共用同一个 `model` 值。
 
 Provider 类型同样查表：`openai-compatible`（SDK 客户端，`base_url` + 可选 `api_key_env`）、`jina`、`typesafe` 与 `faux`。缺少 `api_key_env` 指定的环境变量时构造 Provider 报 `AuthenticationError`；两者都未配置时按本地无密钥服务处理。
 
@@ -192,9 +192,9 @@ StreamStart
 
 ## 6. 验收
 
-离线测试位于 `tests/ai/`，真实服务与新闻库测试位于 `tests/integration/`（`@pytest.mark.integration`）。执行结果、各阶段耗时与用量见 [Phase 1 验收记录](../acceptance/phase1-ai-layer.md)。
+离线测试位于 `tests/ai/`，四类模型的真实服务测试位于 `tests/integration/`（`@pytest.mark.integration`）。执行结果与用量见 [Phase 1 验收记录](../acceptance/phase1-ai-layer.md)。
 
 1. 不同实例下的同名配置解析到各自的服务。同一实例内指向同一后端模型的两套配置各自保留默认参数。未知配置 ID、跨能力调用或不支持的推理档位均在发请求前失败。`tests/ai/test_config_registry.py`
 2. 对开源模型建立请求快照，覆盖推理开关、档位与预算、零温度覆盖、扩展字段冲突及工具续轮状态回传。并发请求互不污染配置。`tests/ai/test_openai_completions.py`
 3. 用录制片段覆盖多工具交错、截断参数、最后一包才有用量、反馈缺失、取消和断流。每次尝试最多交付一个终止结果。`tests/ai/test_openai_completions.py`、`tests/ai/test_transport_retry.py`
-4. 用固定样例核对向量批次顺序、重排索引和 Decision 的三类结果。至少跑通一次检索、重排、证据判定、生成答案的组合任务，分别记录各能力用量。`tests/ai/test_embeddings.py`、`tests/ai/test_rerank.py`、`tests/ai/test_decision.py`、`tests/integration/`
+4. 用固定样例核对向量批次顺序、重排索引和 Decision 的三类结果。分别验证四类模型的返回结构与用量，业务数据源的端到端验收由接入方维护。`tests/ai/test_embeddings.py`、`tests/ai/test_rerank.py`、`tests/ai/test_decision.py`、`tests/integration/`

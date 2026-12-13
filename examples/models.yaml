@@ -43,21 +43,20 @@ providers:
     type: openai-compatible
     base_url: http://localhost:18000/v1
     models:
-      # 新闻库向量列为 halfvec(2560)，与模型原生维度一致。
       # 服务端不支持 dimensions 参数（非 Matryoshka），这里只用于校验输出。
-      news-encoder:
+      encoder:
         model: Qwen3-Embedding-4B-c6172-merged
         api: openai-embeddings
         dimensions: 2560
         batch_size: 16
-        # 沿用媒体项目的查询指令；document 侧不加前缀。
-        query_instruction: "Instruct: 请根据给出的查询检索最相关的新闻文本。\nQuery:"
+        # 仅查询侧添加指令，文档侧保留原文。
+        query_instruction: "Instruct: 请根据给出的查询检索最相关的文档。\nQuery:"
 
   local-rerank:
     type: jina
     base_url: http://localhost:18002/v1
     models:
-      news:
+      ranker:
         model: jina-reranker-v3.5
         api: jina-rerank
         max_documents: 64

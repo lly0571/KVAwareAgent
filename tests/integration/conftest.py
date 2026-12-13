@@ -1,14 +1,11 @@
 """Shared fixtures for integration tests against real local services.
 
-These tests make real requests. They are skipped, not failed, when a
-service or the database is unreachable so the offline suite stays green on
-machines without the services. A skipped test is not a pass: acceptance
-runs must confirm that every integration test actually executed.
+Tests skip unreachable services. Check the skip summary before reporting
+a successful acceptance run.
 """
 
 from __future__ import annotations
 
-import os
 import socket
 from collections.abc import AsyncIterator, Mapping
 from pathlib import Path
@@ -20,7 +17,6 @@ import pytest_asyncio
 from agent_core.ai import AIClient
 
 MODELS_YAML = Path(__file__).resolve().parents[2] / "examples" / "models.yaml"
-DSN_ENV = "KVAGENT_NEWS_DSN"
 
 SERVICE_URLS = {
     "chat": "http://localhost:18001",
@@ -51,14 +47,6 @@ def require_service(name: str) -> None:
         pytest.skip(f"{name} service at {url} is unreachable")
 
 
-def news_dsn() -> str:
-    """Return the news database DSN or skip the test."""
-    dsn = os.environ.get(DSN_ENV)
-    if not dsn:
-        pytest.skip(f"set {DSN_ENV} to run news database tests")
-    return dsn
-
-
 @pytest.fixture(scope="session")
 def services() -> Mapping[str, str]:
     """Known service base URLs."""
@@ -76,12 +64,3 @@ async def client() -> AsyncIterator[AIClient]:
     """Client loaded from ``examples/models.yaml`` with real local providers."""
     async with AIClient.from_yaml(MODELS_YAML) as instance:
         yield instance
-
-
-@pytest.fixture
-def dsn() -> str:
-    """News database DSN from the environment (skips when unset)."""
-    pytest.importorskip(
-        "psycopg", reason="install the news extra with uv sync --locked --extra news"
-    )
-    return news_dsn()

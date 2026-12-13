@@ -33,9 +33,6 @@ integrations = [
     "mcp>=1.12,<2",
     "agent-client-protocol>=0.6,<1",
 ]
-news = [
-    "psycopg[binary]>=3.1,<4",
-]
 
 [dependency-groups]
 dev = [

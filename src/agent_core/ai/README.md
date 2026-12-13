@@ -1,6 +1,6 @@
 # `agent_core.ai` · AI Layer
 
-[模块设计](../../../docs/modules/01-llm.md) · [模型目录示例](../../../examples/models.yaml) · [新闻检索示例](../../../examples/news_search.py) · [Phase 1 验收记录](../../../docs/acceptance/phase1-ai-layer.md)
+[模块设计](../../../docs/modules/01-llm.md) · [模型目录示例](../../../examples/models.yaml) · [Phase 1 验收记录](../../../docs/acceptance/phase1-ai-layer.md)
 
 `AIClient` 提供 Chat、Embedding、Rerank 和 Decision 四类异步调用。应用指定模型配置，AI Layer 负责把请求发给对应服务，将响应转换为 Python 消息、事件或类型化结果。Agent Core 只需接收一个绑定好的 Chat 流函数。节点选择、工具执行和会话存储由上层处理。
 
@@ -111,7 +111,7 @@ if __name__ == "__main__":
 
 ### 调用本地模型
 
-下面的独立脚本使用 [示例目录](../../../examples/models.yaml) 中的四个本地服务。候选文档直接给出，查询向量仅展示维度。实际通过向量召回候选的代码见 [`news_search.py`](../../../examples/news_search.py)。
+下面的独立脚本使用 [示例目录](../../../examples/models.yaml) 中的四个本地服务。候选文档直接给出，查询向量仅展示维度。
 
 ```python
 """Call the four local services with a small set of announcements."""
@@ -133,11 +133,11 @@ async def main() -> None:
     query = "会议改到哪天了？"
     docs = ["周五开放报名。", "主办方公告称会议改至周六。"]
     async with AIClient.from_yaml("examples/models.yaml") as client:
-        encoder = ModelRef("local-embedding", "news-encoder")
+        encoder = ModelRef("local-embedding", "encoder")
         vectors = await client.embed(encoder, [query], purpose="query")
         print("查询向量维度", vectors.dimensions)
 
-        ranker = ModelRef("local-rerank", "news")
+        ranker = ModelRef("local-rerank", "ranker")
         ranked = await client.rerank(ranker, query, docs, top_k=1)
         evidence = docs[ranked.results[0].index]
         decision = await client.decide(
@@ -195,9 +195,9 @@ OpenAI SDK 的自动重试已关闭。AI Layer 默认最多额外尝试两次，
 
 新增连接方式时在 [`providers/`](providers/) 实现工厂并注册 `ProviderSpec`。新增协议时在 [`api/`](api/) 实现相应的适配器并注册 `APISpec`。仅有推理字段或采样差异时，可用 [`register_compat()`](compat/__init__.py) 注册配置。注册模块需在加载模型目录前导入。
 
-用 [Faux](../../../tests/ai/test_faux.py) 测试上层如何消费事件。验证真实协议的请求体、SSE 顺序和异常处理时，使用 [MockTransport 用例](../../../tests/ai/test_openai_completions.py)。集成测试依赖本地服务，新闻库用例还需设置 `KVAGENT_NEWS_DSN`。检查跳过原因后再判断验收结果。
+用 [Faux](../../../tests/ai/test_faux.py) 测试上层如何消费事件。验证真实协议的请求体、SSE 顺序和异常处理时，使用 [MockTransport 用例](../../../tests/ai/test_openai_completions.py)。集成测试直接调用本地模型服务，输入使用固定样例。检查跳过原因后再判断验收结果。
 
 ```bash
 uv run pytest -q tests/ai
-uv run --extra news pytest -q -m integration -rs
+uv run pytest -q -m integration -rs
 ```
