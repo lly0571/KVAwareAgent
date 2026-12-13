@@ -1,0 +1,812 @@
+"""Offline tests for the OpenAI-compatible chat adapter."""
+
+from __future__ import annotations
+
+import asyncio
+
+import httpx
+import pytest
+
+from agent_core.ai.api.openai_completions import (
+    OpenAICompletionsAdapter,
+    build_request_body,
+)
+from agent_core.ai.errors import APIStatusError, ConfigError
+from agent_core.ai.events import (
+    StreamDone,
+    StreamError,
+    StreamEvent,
+    TextDelta,
+    ThinkingDelta,
+    ThinkingEnd,
+    ThinkingStart,
+    ToolCallDelta,
+    ToolCallEnd,
+    ToolCallStart,
+)
+from agent_core.ai.models import ChatModelConfig, ModelEntry, ReasoningConfig
+from agent_core.ai.providers.openai_compatible import OpenAICompatibleProvider
+from agent_core.ai.types import (
+    AssistantMessage,
+    Context,
+    RequestOptions,
+    RetryPolicy,
+    ToolCall,
+    ToolDefinition,
+    ToolResultMessage,
+    UserMessage,
+)
+from tests.ai.conftest import (
+    RecordingSleep,
+    RequestRecorder,
+    delta_chunk,
+    full_usage,
+    make_entry,
+    make_provider,
+    sse,
+    sse_response,
+    usage_chunk,
+)
+
+ADAPTER = OpenAICompletionsAdapter()
+FAST_RETRY = RetryPolicy(max_retries=2, base_delay=0.1, jitter=0.0)
+
+
+def ok_handler(body: bytes):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return sse_response(body)
+
+    return handler
+
+
+async def collect(
+    adapter: OpenAICompletionsAdapter,
+    provider: OpenAICompatibleProvider,
+    entry: ModelEntry,
+    context: Context,
+    options: RequestOptions,
+) -> list[StreamEvent]:
+    return [event async for event in adapter.stream(provider, entry, context, options)]
+
+
+# ---------------------------------------------------------------------------
+# 1. Message conversion and request snapshot
+# ---------------------------------------------------------------------------
+
+
+def test_request_snapshot_messages_tools_and_max_tokens() -> None:
+    context = Context(
+        system="sys prompt",
+        messages=[
+            UserMessage("hello", name="alice"),
+            AssistantMessage(
+                content="",
+                tool_calls=[
+                    ToolCall(
+                        id="call_1",
+                        name="get_weather",
+                        raw_arguments='{"city": "SF"}',
+                    )
+                ],
+            ),
+            ToolResultMessage(
+                tool_call_id="call_1",
+                tool_name="get_weather",
+                content="sunny",
+                is_error=True,
+            ),
+        ],
+        tools=[
+            ToolDefinition(
+                name="zeta",
+                description="second",
+                parameters={"z": {"y": 1}, "a": 2},
+            ),
+            ToolDefinition(name="alpha", description="first"),
+        ],
+    )
+    config = make_entry(stream_usage=False, max_output_tokens=100).config
+    assert isinstance(config, ChatModelConfig)
+    body = build_request_body(config, context, RequestOptions(max_output_tokens=50))
+
+    assert body["messages"] == [
+        {"role": "system", "content": "sys prompt"},
+        {"role": "user", "content": "hello", "name": "alice"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "arguments": '{"city": "SF"}',
+                    },
+                }
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+    ]
+    assert "is_error" not in body["messages"][3]
+    assert "stream_options" not in body
+    assert body["max_tokens"] == 50
+    assert [tool["function"]["name"] for tool in body["tools"]] == ["alpha", "zeta"]
+    assert body["tools"][1]["function"]["parameters"] == {"a": 2, "z": {"y": 1}}
+    assert body["stream"] is True
+    assert "tool_choice" not in body
+
+
+# ---------------------------------------------------------------------------
+# 2. Interleaved tool calls
+# ---------------------------------------------------------------------------
+
+
+async def test_interleaved_tool_calls() -> None:
+    body = sse(
+        delta_chunk(
+            tool_calls=[
+                {
+                    "index": 0,
+                    "id": "call_a",
+                    "function": {"name": "alpha", "arguments": ""},
+                }
+            ]
+        ),
+        delta_chunk(
+            tool_calls=[
+                {
+                    "index": 1,
+                    "id": "call_b",
+                    "function": {"name": "beta", "arguments": ""},
+                }
+            ]
+        ),
+        delta_chunk(tool_calls=[{"index": 0, "function": {"arguments": '{"x":'}}]),
+        delta_chunk(tool_calls=[{"index": 1, "function": {"arguments": '{"y":'}}]),
+        delta_chunk(tool_calls=[{"index": 0, "function": {"arguments": '"1"}'}}]),
+        delta_chunk(tool_calls=[{"index": 1, "function": {"arguments": '"2"}'}}]),
+        delta_chunk(finish_reason="tool_calls"),
+    )
+    recorder = RequestRecorder()
+    provider = make_provider(recorder.handler_for([ok_handler(body)]))
+    events = await collect(
+        ADAPTER,
+        provider,
+        make_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(),
+    )
+
+    starts = [e for e in events if isinstance(e, ToolCallStart)]
+    assert [(e.index, e.id, e.name) for e in starts] == [
+        (0, "call_a", "alpha"),
+        (1, "call_b", "beta"),
+    ]
+    deltas = [e for e in events if isinstance(e, ToolCallDelta)]
+    assert [(e.index, e.arguments_delta) for e in deltas] == [
+        (0, '{"x":'),
+        (1, '{"y":'),
+        (0, '"1"}'),
+        (1, '"2"}'),
+    ]
+    ends = [e for e in events if isinstance(e, ToolCallEnd)]
+    assert [e.index for e in ends] == [0, 1]
+    assert ends[0].tool_call.arguments == {"x": "1"}
+    assert ends[1].tool_call.arguments == {"y": "2"}
+    assert ends[0].tool_call.parse_error is None
+
+    done = events[-1]
+    assert isinstance(done, StreamDone)
+    assert done.message.stop_reason == "tool_calls"
+    assert done.attempts == 1
+    assert [c.id for c in done.message.tool_calls] == ["call_a", "call_b"]
+    await provider.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. Truncated tool call
+# ---------------------------------------------------------------------------
+
+
+async def test_truncated_tool_call_reports_parse_error() -> None:
+    body = sse(
+        delta_chunk(
+            tool_calls=[
+                {
+                    "index": 0,
+                    "id": "call_x",
+                    "function": {"name": "alpha", "arguments": ""},
+                }
+            ]
+        ),
+        delta_chunk(tool_calls=[{"index": 0, "function": {"arguments": '{"x": '}}]),
+        delta_chunk(finish_reason="length"),
+    )
+    provider = make_provider(ok_handler(body))
+    events = await collect(
+        ADAPTER,
+        provider,
+        make_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(),
+    )
+
+    done = events[-1]
+    assert isinstance(done, StreamDone)
+    assert done.message.stop_reason == "length"
+    call = done.message.tool_calls[0]
+    assert call.arguments == {}
+    assert call.parse_error is not None
+    assert call.raw_arguments == '{"x": '
+    await provider.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. Tail-only usage
+# ---------------------------------------------------------------------------
+
+
+async def test_tail_only_usage_merges_and_reasoning_not_added() -> None:
+    body = sse(
+        delta_chunk(content="hello"),
+        usage_chunk({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}),
+        delta_chunk(finish_reason="stop"),
+        usage_chunk(
+            full_usage(
+                prompt_tokens=10,
+                completion_tokens=20,
+                cached_tokens=8,
+                created_cache_tokens=3,
+                reasoning_tokens=5,
+            )
+        ),
+    )
+    provider = make_provider(ok_handler(body))
+    events = await collect(
+        ADAPTER,
+        provider,
+        make_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(),
+    )
+
+    done = events[-1]
+    assert isinstance(done, StreamDone)
+    usage = done.message.usage
+    assert usage is not None
+    assert usage.input_tokens == 10
+    assert usage.output_tokens == 20
+    assert usage.cache_read_tokens == 8
+    assert usage.cache_write_tokens == 3
+    assert usage.reasoning_tokens == 5
+    assert usage.duration_ms is not None and usage.duration_ms >= 0
+    await provider.close()
+
+
+async def test_usage_only_in_final_chunk() -> None:
+    body = sse(
+        delta_chunk(content="hi"),
+        delta_chunk(finish_reason="stop"),
+        usage_chunk(full_usage(prompt_tokens=4, completion_tokens=7, cached_tokens=2)),
+    )
+    provider = make_provider(ok_handler(body))
+    events = await collect(
+        ADAPTER,
+        provider,
+        make_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(),
+    )
+    done = events[-1]
+    assert isinstance(done, StreamDone)
+    assert done.message.usage is not None
+    assert done.message.usage.input_tokens == 4
+    assert done.message.usage.output_tokens == 7
+    assert done.message.usage.cache_read_tokens == 2
+    await provider.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Reasoning
+# ---------------------------------------------------------------------------
+
+
+def qwen_entry(default: str = "on"):
+    return make_entry(
+        profile="qwen-thinking-toggle",
+        reasoning=ReasoningConfig(supported=["on", "off"], default=default),
+    )
+
+
+async def test_reasoning_default_on_uses_qwen_sampling() -> None:
+    recorder = RequestRecorder()
+    provider = make_provider(
+        recorder.handler_for([ok_handler(sse(delta_chunk(content="ok")))]),
+    )
+    await collect(
+        ADAPTER,
+        provider,
+        qwen_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(),
+    )
+    body = recorder.bodies[0]
+    assert body["chat_template_kwargs"]["enable_thinking"] is True
+    assert body["temperature"] == 0.6
+    assert body["top_p"] == 0.95
+    assert body["top_k"] == 20
+    await provider.close()
+
+
+async def test_reasoning_per_call_off() -> None:
+    recorder = RequestRecorder()
+    provider = make_provider(
+        recorder.handler_for([ok_handler(sse(delta_chunk(content="ok")))]),
+    )
+    await collect(
+        ADAPTER,
+        provider,
+        qwen_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(reasoning="off"),
+    )
+    body = recorder.bodies[0]
+    assert body["chat_template_kwargs"]["enable_thinking"] is False
+    assert body["temperature"] == 0.7
+    assert body["top_p"] == 0.8
+    assert body["top_k"] == 20
+    await provider.close()
+
+
+async def test_reasoning_per_call_zero_temperature_preserved() -> None:
+    recorder = RequestRecorder()
+    provider = make_provider(
+        recorder.handler_for([ok_handler(sse(delta_chunk(content="ok")))]),
+    )
+    await collect(
+        ADAPTER,
+        provider,
+        qwen_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(temperature=0),
+    )
+    assert recorder.bodies[0]["temperature"] == 0.0
+    await provider.close()
+
+
+async def test_unsupported_reasoning_level_raises_before_request() -> None:
+    recorder = RequestRecorder()
+    provider = make_provider(recorder.handler_for([ok_handler(sse())]))
+    with pytest.raises(ConfigError):
+        ADAPTER.stream(
+            provider,
+            qwen_entry(),
+            Context(messages=[UserMessage("go")]),
+            RequestOptions(reasoning="high"),
+        )
+    assert recorder.bodies == []
+    await provider.close()
+
+
+async def test_reasoning_option_without_reasoning_config_raises() -> None:
+    recorder = RequestRecorder()
+    provider = make_provider(recorder.handler_for([ok_handler(sse())]))
+    with pytest.raises(ConfigError):
+        ADAPTER.stream(
+            provider,
+            make_entry(),
+            Context(messages=[UserMessage("go")]),
+            RequestOptions(reasoning="on"),
+        )
+    assert recorder.bodies == []
+    await provider.close()
+
+
+async def test_reasoning_deltas_in_reasoning_field() -> None:
+    body = sse(
+        delta_chunk(reasoning="let me think"),
+        delta_chunk(content="answer"),
+        delta_chunk(finish_reason="stop"),
+    )
+    provider = make_provider(ok_handler(body))
+    events = await collect(
+        ADAPTER,
+        provider,
+        qwen_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(),
+    )
+    kinds = [type(e).__name__ for e in events]
+    assert "ThinkingStart" in kinds
+    assert "ThinkingDelta" in kinds
+    assert "ThinkingEnd" in kinds
+    thinking = [e for e in events if isinstance(e, ThinkingDelta)]
+    assert thinking[0].text == "let me think"
+    done = events[-1]
+    assert isinstance(done, StreamDone)
+    assert done.message.thinking == "let me think"
+    assert done.message.content == "answer"
+    await provider.close()
+
+
+async def test_reasoning_deltas_in_reasoning_content_field() -> None:
+    body = sse(
+        delta_chunk(reasoning_content="deep thoughts"),
+        delta_chunk(finish_reason="stop"),
+    )
+    provider = make_provider(ok_handler(body))
+    events = await collect(
+        ADAPTER,
+        provider,
+        make_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(),
+    )
+    assert any(isinstance(e, ThinkingStart) for e in events)
+    assert any(isinstance(e, ThinkingEnd) for e in events)
+    done = events[-1]
+    assert isinstance(done, StreamDone)
+    assert done.message.thinking == "deep thoughts"
+    await provider.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. extra_body conflicts
+# ---------------------------------------------------------------------------
+
+
+async def test_model_extra_body_merged() -> None:
+    recorder = RequestRecorder()
+    provider = make_provider(
+        recorder.handler_for([ok_handler(sse(delta_chunk(content="ok")))]),
+    )
+    await collect(
+        ADAPTER,
+        provider,
+        make_entry(extra_body={"repetition_penalty": 1.05}),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(),
+    )
+    assert recorder.bodies[0]["repetition_penalty"] == 1.05
+    await provider.close()
+
+
+async def test_extra_body_conflicting_managed_field_raises() -> None:
+    recorder = RequestRecorder()
+    provider = make_provider(recorder.handler_for([ok_handler(sse())]))
+    with pytest.raises(ConfigError, match="temperature"):
+        ADAPTER.stream(
+            provider,
+            make_entry(temperature=0.7),
+            Context(messages=[UserMessage("go")]),
+            RequestOptions(extra_body={"temperature": 0.3}),
+        )
+    assert recorder.bodies == []
+    await provider.close()
+
+
+async def test_extra_body_equal_managed_value_passes() -> None:
+    recorder = RequestRecorder()
+    provider = make_provider(
+        recorder.handler_for([ok_handler(sse(delta_chunk(content="ok")))]),
+    )
+    await collect(
+        ADAPTER,
+        provider,
+        make_entry(temperature=0.7),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(extra_body={"temperature": 0.7}),
+    )
+    assert recorder.bodies[0]["temperature"] == 0.7
+    await provider.close()
+
+
+async def test_extra_body_conflicting_reasoning_fragment_raises() -> None:
+    recorder = RequestRecorder()
+    provider = make_provider(recorder.handler_for([ok_handler(sse())]))
+    with pytest.raises(ConfigError, match="enable_thinking"):
+        ADAPTER.stream(
+            provider,
+            qwen_entry(default="off"),
+            Context(messages=[UserMessage("go")]),
+            RequestOptions(
+                extra_body={"chat_template_kwargs": {"enable_thinking": True}}
+            ),
+        )
+    assert recorder.bodies == []
+    await provider.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. Retry behaviour
+# ---------------------------------------------------------------------------
+
+
+def status_handler(status: int, *, headers: dict[str, str] | None = None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status,
+            headers=headers or {},
+            json={"error": {"message": f"status {status}"}},
+        )
+
+    return handler
+
+
+def connect_error_handler(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("connection refused")
+
+
+async def test_retry_after_429_then_success() -> None:
+    sleep = RecordingSleep()
+    recorder = RequestRecorder()
+    provider = make_provider(
+        recorder.handler_for(
+            [
+                status_handler(429, headers={"retry-after": "1"}),
+                ok_handler(sse(delta_chunk(content="ok"))),
+            ]
+        ),
+        retry=FAST_RETRY,
+        sleep=sleep,
+    )
+    events = await collect(
+        ADAPTER,
+        provider,
+        make_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(),
+    )
+    assert isinstance(events[-1], StreamDone)
+    assert events[-1].attempts == 2
+    assert sleep.calls and sleep.calls[0] >= 1.0
+    await provider.close()
+
+
+async def test_retry_503_then_success() -> None:
+    sleep = RecordingSleep()
+    recorder = RequestRecorder()
+    provider = make_provider(
+        recorder.handler_for(
+            [status_handler(503), ok_handler(sse(delta_chunk(content="ok")))]
+        ),
+        retry=FAST_RETRY,
+        sleep=sleep,
+    )
+    events = await collect(
+        ADAPTER,
+        provider,
+        make_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(),
+    )
+    assert isinstance(events[-1], StreamDone)
+    assert events[-1].attempts == 2
+    assert sleep.calls == pytest.approx([0.1], abs=1e-6)
+    await provider.close()
+
+
+async def test_retry_connection_error_then_success() -> None:
+    sleep = RecordingSleep()
+    recorder = RequestRecorder()
+    provider = make_provider(
+        recorder.handler_for(
+            [connect_error_handler, ok_handler(sse(delta_chunk(content="ok")))]
+        ),
+        retry=FAST_RETRY,
+        sleep=sleep,
+    )
+    events = await collect(
+        ADAPTER,
+        provider,
+        make_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(),
+    )
+    assert isinstance(events[-1], StreamDone)
+    assert events[-1].attempts == 2
+    await provider.close()
+
+
+async def test_400_not_retried() -> None:
+    sleep = RecordingSleep()
+    provider = make_provider(status_handler(400), retry=FAST_RETRY, sleep=sleep)
+    events = await collect(
+        ADAPTER,
+        provider,
+        make_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(),
+    )
+    error_event = events[-1]
+    assert isinstance(error_event, StreamError)
+    assert isinstance(error_event.error, APIStatusError)
+    assert error_event.error.retryable is False
+    assert error_event.attempts == 1
+    assert sleep.calls == []
+    await provider.close()
+
+
+async def test_three_503s_exhaust_budget() -> None:
+    sleep = RecordingSleep()
+    provider = make_provider(status_handler(503), retry=FAST_RETRY, sleep=sleep)
+    events = await collect(
+        ADAPTER,
+        provider,
+        make_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(),
+    )
+    error_event = events[-1]
+    assert isinstance(error_event, StreamError)
+    assert error_event.attempts == 3
+    assert len(sleep.calls) == 2
+    await provider.close()
+
+
+async def test_no_replay_after_text_delta() -> None:
+    closed = False
+
+    async def broken_body():
+        nonlocal closed
+        try:
+            yield sse(delta_chunk(content="partial answer"), done=False)
+            raise httpx.ConnectError("dropped")
+        finally:
+            closed = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=broken_body()
+        )
+
+    sleep = RecordingSleep()
+    provider = make_provider(handler, retry=FAST_RETRY, sleep=sleep)
+    events = await collect(
+        ADAPTER,
+        provider,
+        make_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(),
+    )
+    error_event = events[-1]
+    assert isinstance(error_event, StreamError)
+    assert error_event.attempts == 1
+    assert sleep.calls == []
+    assert error_event.error.partial_message is not None
+    assert error_event.error.partial_message.content == "partial answer"
+    assert error_event.error.partial_message.stop_reason is None
+    await provider.close()
+
+
+async def test_deadline_respected_on_retry_after() -> None:
+    sleep = RecordingSleep()
+    provider = make_provider(
+        status_handler(429, headers={"retry-after": "3600"}),
+        retry=FAST_RETRY,
+        sleep=sleep,
+    )
+    events = await collect(
+        ADAPTER,
+        provider,
+        make_entry(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(timeout=0.05),
+    )
+    error_event = events[-1]
+    assert isinstance(error_event, StreamError)
+    assert error_event.attempts == 1
+    assert sleep.calls == []
+    await provider.close()
+
+
+# ---------------------------------------------------------------------------
+# 8. Cancellation
+# ---------------------------------------------------------------------------
+
+
+async def test_cancellation_propagates_and_closes_stream() -> None:
+    closed = False
+    started = asyncio.Event()
+    got_delta = asyncio.Event()
+
+    async def hanging_body():
+        nonlocal closed
+        try:
+            yield sse(delta_chunk(content="first"), done=False)
+            started.set()
+            await asyncio.Event().wait()
+        finally:
+            closed = True
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=hanging_body()
+        )
+
+    provider = make_provider(handler)
+    stream = ADAPTER.stream(
+        provider, make_entry(), Context(messages=[UserMessage("go")]), RequestOptions()
+    )
+
+    async def consume():
+        async for event in stream:
+            if isinstance(event, TextDelta):
+                got_delta.set()
+
+    task = asyncio.create_task(consume())
+    await started.wait()
+    await got_delta.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert closed
+    await provider.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. Capability and config errors before network
+# ---------------------------------------------------------------------------
+
+
+async def test_tools_without_support_raises_before_request() -> None:
+    recorder = RequestRecorder()
+    provider = make_provider(recorder.handler_for([ok_handler(sse())]))
+    context = Context(
+        messages=[UserMessage("go")],
+        tools=[ToolDefinition(name="alpha", description="d")],
+    )
+    with pytest.raises(ConfigError):
+        ADAPTER.stream(
+            provider, make_entry(supports_tools=False), context, RequestOptions()
+        )
+    assert recorder.bodies == []
+    await provider.close()
+
+
+async def test_orphan_tool_result_raises() -> None:
+    recorder = RequestRecorder()
+    provider = make_provider(recorder.handler_for([ok_handler(sse())]))
+    context = Context(
+        messages=[
+            ToolResultMessage(tool_call_id="call_x", tool_name="alpha", content="r")
+        ]
+    )
+    with pytest.raises(ConfigError):
+        ADAPTER.stream(provider, make_entry(), context, RequestOptions())
+    assert recorder.bodies == []
+    await provider.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Concurrency
+# ---------------------------------------------------------------------------
+
+
+async def test_concurrent_requests_keep_own_settings() -> None:
+    recorder = RequestRecorder()
+    provider = make_provider(
+        recorder.handler_for([ok_handler(sse(delta_chunk(content="ok")))]),
+    )
+    entry_a = make_entry(temperature=0.1)
+    entry_b = make_entry(temperature=0.9)
+
+    async def run(entry):
+        events = await collect(
+            ADAPTER,
+            provider,
+            entry,
+            Context(messages=[UserMessage("go")]),
+            RequestOptions(),
+        )
+        assert isinstance(events[-1], StreamDone)
+
+    await asyncio.gather(run(entry_a), run(entry_b))
+    temps = sorted(body["temperature"] for body in recorder.bodies)
+    assert temps == [0.1, 0.9]
+    assert isinstance(entry_a.config, ChatModelConfig)
+    assert isinstance(entry_b.config, ChatModelConfig)
+    assert entry_a.config.temperature == 0.1
+    assert entry_b.config.temperature == 0.9
+    await provider.close()
