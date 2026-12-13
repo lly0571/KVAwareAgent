@@ -76,6 +76,7 @@ from agent_core.ai.types import (
     ToolCall,
     Usage,
 )
+from agent_core.ai.utils.extra_body import resolve_extra_body
 from agent_core.ai.utils.serialize import validate_history
 
 __all__ = [
@@ -603,10 +604,20 @@ class FauxEmbeddingAdapter:
                 "faux-embedding requires an EmbeddingModelConfig, got "
                 f"{type(config).__name__}"
             )
+        extra = resolve_extra_body(
+            config,
+            options,
+            managed={"model": config.model},
+            reserved=("input", "dimensions"),
+        )
         script = provider.take_script(entry.model_id, "embedding")
         assert isinstance(script, FauxEmbeddingScript)
         provider.record_call(
-            entry.model_id, "embedding", options=options, texts=list(texts)
+            entry.model_id,
+            "embedding",
+            options=options,
+            texts=list(texts),
+            extra_body=extra,
         )
         if config.dimensions is not None and config.dimensions != script.dimensions:
             raise ProtocolError(
@@ -697,6 +708,16 @@ class FauxRerankAdapter:
                 f"model '{entry.model_id}' accepts at most "
                 f"{config.max_documents} documents, got {len(documents)}"
             )
+        extra = resolve_extra_body(
+            config,
+            options,
+            managed={
+                "model": config.model,
+                "query": query,
+                "documents": list(documents),
+                "top_n": top_k,
+            },
+        )
         script = provider.take_script(entry.model_id, "rerank")
         assert isinstance(script, FauxRerankScript)
         provider.record_call(
@@ -705,6 +726,7 @@ class FauxRerankAdapter:
             options=options,
             query=query,
             documents=list(documents),
+            extra_body=extra,
         )
         if script.scores is not None and len(script.scores) != len(documents):
             raise ProtocolError(
@@ -803,6 +825,17 @@ class FauxDecisionAdapter:
         effective = instructions if instructions is not None else config.instructions
         if effective and not config.supports_instructions:
             raise ConfigError(f"model '{entry.model_id}' does not support instructions")
+        extra = resolve_extra_body(
+            config,
+            options,
+            managed={
+                "model": config.model,
+                "state": state,
+                "instructions": effective,
+                "request_id": options.request_id if options else None,
+            },
+            reserved=("questions",),
+        )
         script = provider.take_script(entry.model_id, "decision")
         assert isinstance(script, FauxDecisionScript)
         provider.record_call(
@@ -811,6 +844,7 @@ class FauxDecisionAdapter:
             options=options,
             state=state,
             questions=dict(questions),
+            extra_body=extra,
         )
         executor = RetryExecutor(
             (options.retry if options is not None else None)

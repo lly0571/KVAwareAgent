@@ -242,6 +242,27 @@ async def test_invalid_history_raises_config_error():
         client.stream(CHAT, context)
 
 
+async def test_non_chat_extensions_are_recorded_without_consuming_invalid_calls():
+    client, provider = make_client(
+        {
+            "embed": FauxEmbeddingScript(dimensions=4),
+            "rerank": FauxRerankScript(),
+            "decide": FauxDecisionScript(
+                answers={"q": BoolAnswer(probability=0.6, confidence=0.8)}
+            ),
+        }
+    )
+    with pytest.raises(ConfigError, match="model"):
+        await client.embed(
+            EMBED, ["a"], options=RequestOptions(extra_body={"model": "wrong"})
+        )
+    options = RequestOptions(extra_body={"test": {"value": 0}})
+    await client.embed(EMBED, ["a"], options=options)
+    await client.rerank(RERANK, "q", ["a"], options=options)
+    await client.decide(DECIDE, "a", {"q": BoolQuestion("yes?")}, options=options)
+    assert [call["extra_body"] for call in provider.calls] == [options.extra_body] * 3
+
+
 async def test_embedding_order_determinism_and_instruction_prefixes():
     client, provider = make_client({"embed": FauxEmbeddingScript(dimensions=4)})
     result = await client.embed(EMBED, ["a", "b"], purpose="document")

@@ -111,6 +111,34 @@ def choice_question():
     )
 
 
+async def test_decision_extra_body_merged_and_guarded():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=decision_body({"q1": CHOICE_ANSWER}))
+
+    provider = make_provider(handler)
+    adapter = TypesafeSystemOneAdapter()
+    state = {"text": "original"}
+    questions = {"q1": choice_question()}
+    entry = make_entry(extra_body={"diagnostics": True}, supports_instructions=False)
+    await adapter.decide(
+        provider, entry, state, questions, RequestOptions(extra_body={"seed": 0})
+    )
+    assert bodies[0]["diagnostics"] is True and bodies[0]["seed"] == 0
+    for key in ("state", "questions", "instructions"):
+        with pytest.raises(ConfigError, match=key):
+            await adapter.decide(
+                provider,
+                entry,
+                state,
+                questions,
+                RequestOptions(extra_body={key: {"added": 1}}),
+            )
+    assert state == {"text": "original"} and len(bodies) == 1
+
+
 async def test_choice_question_body_and_answer():
     requests = []
 

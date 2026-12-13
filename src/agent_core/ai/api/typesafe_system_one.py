@@ -41,6 +41,7 @@ from agent_core.ai.types import (
     ScoreAnswer,
     ScoreQuestion,
 )
+from agent_core.ai.utils.extra_body import resolve_extra_body
 from agent_core.ai.utils.usage import usage_from_details
 
 __all__ = ["TypesafeSystemOneAdapter"]
@@ -240,6 +241,11 @@ class TypesafeSystemOneAdapter:
             body["instructions"] = effective
         if options is not None and options.request_id:
             body["request_id"] = options.request_id
+        body.update(
+            resolve_extra_body(
+                config, options, managed=body, reserved=("instructions", "request_id")
+            )
+        )
 
         policy = (
             options.retry

@@ -23,6 +23,7 @@ from agent_core.ai.types import (
     RerankResult,
     RetryPolicy,
 )
+from agent_core.ai.utils.extra_body import resolve_extra_body
 from agent_core.ai.utils.usage import usage_from_details
 
 __all__ = ["JinaRerankAdapter"]
@@ -97,6 +98,9 @@ class JinaRerankAdapter:
         }
         if top_k is not None:
             body["top_n"] = top_k
+        body.update(
+            resolve_extra_body(config, options, managed=body, reserved=("top_n",))
+        )
 
         policy = (
             options.retry

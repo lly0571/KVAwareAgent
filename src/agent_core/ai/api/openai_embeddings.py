@@ -29,6 +29,7 @@ from agent_core.ai.types import (
     RequestOptions,
     RetryPolicy,
 )
+from agent_core.ai.utils.extra_body import resolve_extra_body
 from agent_core.ai.utils.usage import usage_from_details
 
 __all__ = ["OpenAIEmbeddingsAdapter"]
@@ -145,6 +146,12 @@ class OpenAIEmbeddingsAdapter:
                 f"{purpose}_instruction is set but empty; unset it or give it content"
             )
 
+        extra = resolve_extra_body(
+            config,
+            options,
+            managed={"model": config.model},
+            reserved=("input", "dimensions"),
+        )
         timeout = (
             options.timeout
             if options is not None and options.timeout is not None
@@ -177,7 +184,10 @@ class OpenAIEmbeddingsAdapter:
                 )
                 try:
                     return await svc.client.embeddings.create(
-                        model=config.model, input=inputs, timeout=remaining
+                        model=config.model,
+                        input=inputs,
+                        timeout=remaining,
+                        extra_body=extra or None,
                     )
                 except openai.APIError as exc:
                     raise map_openai_error(exc) from exc
@@ -202,7 +212,7 @@ class OpenAIEmbeddingsAdapter:
             dimensions=dimensions,
             usage=usage_from_details(**merged, duration_ms=duration_ms),
             model=(last.model or config.model) if last is not None else config.model,
-            request_id=last.id if last is not None else None,
+            request_id=getattr(last, "id", None),
         )
 
     def _validate_batch(

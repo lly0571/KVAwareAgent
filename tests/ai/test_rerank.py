@@ -115,6 +115,27 @@ async def test_top_n_present_only_when_top_k_given():
     assert requests[0]["documents"] == ["a", "b", "c"]
 
 
+async def test_rerank_extra_body_merged_and_guarded():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=rerank_body([rerank_result(0, 0.8, "a")]))
+
+    provider = make_provider(handler)
+    adapter = JinaRerankAdapter()
+    entry = make_entry(extra_body={"return_documents": False})
+    options = RequestOptions(extra_body={"truncate": True})
+    await adapter.rerank(provider, entry, "q", ["a"], None, options)
+    assert bodies[0]["return_documents"] is False and bodies[0]["truncate"] is True
+    for key in ("query", "top_n", "model"):
+        with pytest.raises(ConfigError, match=key):
+            await adapter.rerank(
+                provider, make_entry(extra_body={key: 5}), "q", ["a"], None, None
+            )
+    assert len(bodies) == 1
+
+
 async def test_count_mismatch_raises_protocol_error():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(

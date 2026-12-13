@@ -116,6 +116,28 @@ async def test_single_request_body_and_result():
     assert result.request_id == "emb-1"
 
 
+async def test_standard_response_without_id():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "model": "bge-m3",
+                "data": [vector_item(0, [0.1, 0.2])],
+                "usage": {"prompt_tokens": 2, "total_tokens": 2},
+            },
+        )
+
+    provider = make_provider(handler)
+    result = await OpenAIEmbeddingsAdapter().embed(
+        provider, make_entry(), ["hello"], "document", None
+    )
+    await provider.close()
+    assert result.request_id is None
+    assert result.embeddings == [[0.1, 0.2]]
+    assert result.usage.input_tokens == 2
+
+
 async def test_batched_requests_reassemble_by_index():
     requests = []
     vectors = {f"t{i}": [float(i), float(i) + 1.0] for i in range(5)}
@@ -142,6 +164,31 @@ async def test_batched_requests_reassemble_by_index():
     assert requests[2]["input"] == ["t4"]
     assert result.embeddings == [vectors[f"t{i}"] for i in range(5)]
     assert result.dimensions == 2
+
+
+async def test_embedding_extra_body_merged_per_batch_and_guarded():
+    bodies = []
+
+    def handler(request):
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=embedding_body([vector_item(0, [0.5])]))
+
+    provider = make_provider(handler)
+    adapter = OpenAIEmbeddingsAdapter()
+    entry = make_entry(batch_size=1, extra_body={"params": {"a": 1, "b": 2}})
+    options = RequestOptions(extra_body={"params": {"b": 0}, "normalize": False})
+    await adapter.embed(provider, entry, ["a", "b"], "query", options)
+    assert len(bodies) == 2
+    for body in bodies:
+        assert body["params"] == {"a": 1, "b": 0}
+        assert body["normalize"] is False
+    assert entry.config.extra_body == {"params": {"a": 1, "b": 2}}
+    with pytest.raises(ConfigError, match="input"):
+        await adapter.embed(
+            provider, entry, ["a"], "query", RequestOptions(extra_body={"input": []})
+        )
+    assert len(bodies) == 2
+    await provider.close()
 
 
 async def test_query_and_document_instruction_prefixes():
