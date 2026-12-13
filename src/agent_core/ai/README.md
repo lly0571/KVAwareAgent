@@ -1,0 +1,203 @@
+# `agent_core.ai` · AI Layer
+
+[模块设计](../../../docs/modules/01-llm.md) · [模型目录示例](../../../examples/models.yaml) · [新闻检索示例](../../../examples/news_search.py) · [Phase 1 验收记录](../../../docs/acceptance/phase1-ai-layer.md)
+
+`AIClient` 提供 Chat、Embedding、Rerank 和 Decision 四类异步调用。应用指定模型配置，AI Layer 负责把请求发给对应服务，将响应转换为 Python 消息、事件或类型化结果。Agent Core 只需接收一个绑定好的 Chat 流函数。节点选择、工具执行和会话存储由上层处理。
+
+## 代码结构与调用路径
+
+以 `client.stream(ModelRef("local-chat", "writer"), context)` 为例。沿着一次请求看，关键步骤是解析配置、取得客户端、执行协议转换。
+
+```text
+AIClient.stream(ref, context)
+  ├─ ModelCatalog.require(ref, "chat")  → ModelEntry
+  ├─ API_REGISTRY.get(entry.config.api) → 取得 ChatAdapter
+  ├─ AIClient.provider("local-chat")    → 按 type 创建或复用 Provider
+  └─ adapter.stream(provider, entry, context, options)
+       ├─ 校验工具历史，解析推理档位与采样参数
+       ├─ 通过 Provider 持有的异步 SDK 发送请求、解码 SSE
+       └─ 拼接增量，产出 StreamEvent
+```
+
+| 阅读入口 | 负责的逻辑 |
+|---|---|
+| [`__init__.py`](__init__.py) · [`client.py`](client.py) | 导出公共类型。`AIClient` 校验调用能力、分派请求并管理 Provider 生命周期。`BoundModel` 固定一个 Chat 引用 |
+| [`models.py`](models.py) · [`registry.py`](registry.py) | `ModelCatalog` 加载 YAML 或字典。两个注册表分别保存 Provider 工厂和 API 适配器，四种 `Protocol` 约束调用签名 |
+| [`providers/`](providers/) | 解析凭证，创建和关闭 SDK 或 HTTP 客户端。[`faux.py`](providers/faux.py) 以脚本提供离线响应 |
+| [`api/`](api/) | 每种协议一个适配器，负责请求构造、响应校验和错误映射。流式状态保存在 [Chat 适配器](api/openai_completions.py) 的单次尝试中 |
+| [`compat/`](compat/) · [`utils/`](utils/) | 前者处理模型特有的推理字段和采样规则。后者负责工具历史、确定性序列化、扩展参数与用量合并 |
+| [`transport/`](transport/) | `HttpTransport` 为 Jina 和 System One 发送 JSON 请求。`RetryExecutor` 提供各协议共用的重试判断 |
+| [`types.py`](types.py) · [`events.py`](events.py) · [`errors.py`](errors.py) | 调用方可见的消息、选项、结果、流事件与错误。应用无需解析厂商 SDK 对象 |
+
+### 为什么分开注册 Provider 和 API
+
+Provider 的 `type` 决定如何连接服务，模型的 `api` 决定如何收发数据及提供哪种能力。例如，同一 OpenAI 兼容服务可以让 Chat 和 Embedding 共用一个 SDK 客户端，同时使用不同的请求格式和响应校验。
+
+| Provider `type` | 模型 `api` | 适配器使用的接口 |
+|---|---|---|
+| `openai-compatible` | [`openai-completions`](api/openai_completions.py) · [`openai-embeddings`](api/openai_embeddings.py) | 异步 SDK 的 Chat Completions 和 Embeddings |
+| `jina` | [`jina-rerank`](api/jina_rerank.py) | `POST /rerank` |
+| `typesafe` | [`typesafe-system-one`](api/typesafe_system_one.py) | `POST /systemone` |
+| `faux` | `faux-chat` · `faux-embedding` · `faux-rerank` · `faux-decision` | 进程内脚本，按 `model_id` 查找 |
+
+`ModelRef(provider_id, model_id)` 定位 `providers[provider_id].models[model_id]`。示例中的 `local-chat.writer` 和 `local-chat.fast` 都向服务发送 `model: Qwen4-35B-A3B-NVFP4`，各自保留独立的推理和采样默认值。配置时请按上表配对，当前目录加载阶段不会排除所有不兼容的组合。
+
+## 公开 API
+
+从 `agent_core.ai` 导入公共接口。用 `AIClient.from_yaml(path)` 或 `AIClient.from_dict(data)` 创建客户端，推荐在 `async with` 内复用。首次使用某个 Provider 时才构造实例并读取 `api_key_env` 指向的环境变量，退出时关闭已创建和注入的实例。
+
+| 调用方式 | 返回值与用途 |
+|---|---|
+| `client.resolve(ref)` | `ModelEntry`，查看配置与能力。可用 `client.catalog.list_models("chat")` 过滤目录 |
+| `client.stream(ref, context)` | `AsyncIterator[StreamEvent]`，直接用 `async for` 消费 |
+| `await client.complete(ref, context)` | `AssistantMessage`，包含正文、思考内容、工具调用、停止原因与用量 |
+| `client.stream_once(ref, context)` | 单次尝试的事件流，供上层自行控制重试或切换节点 |
+| `client.bind(ref)` | 可调用的 `BoundModel`，可作为 `stream_fn(context, options)` 注入 Agent，也提供 `.complete()` |
+| `await client.embed(ref, texts, purpose="query")` | `EmbeddingResult.embeddings` 按输入顺序返回。`purpose` 默认为 `"document"`，决定添加哪种指令前缀 |
+| `await client.rerank(ref, query, documents, top_k=5)` | `RerankResult.results` 按分数降序排列，`item.index` 指回原文档。省略 `top_k` 保留全部 |
+| `await client.decide(ref, state, questions)` | `DecisionResult.answers` 按问题 ID 索引。`ChoiceQuestion`、`BoolQuestion`、`ScoreQuestion` 分别返回选项、为真的概率和期望档位等信息 |
+
+### 离线运行一次 Chat 流
+
+在仓库根目录用 Python 3.12+ 执行 `uv sync --locked`。将示例保存为 `demo.py` 后运行 `uv run python demo.py`。已有事件循环时，省略脚本入口，直接 `await main()`。
+
+```python
+"""Consume a scripted chat stream without a model server."""
+
+import asyncio
+
+from agent_core.ai import (
+    AIClient,
+    AssistantMessage,
+    Context,
+    ModelCatalog,
+    ModelRef,
+    ProtocolError,
+    StreamDone,
+    StreamError,
+    TextDelta,
+    UserMessage,
+)
+from agent_core.ai.providers.faux import FauxChatScript, FauxProvider
+
+
+async def show_reply(client: AIClient, ref: ModelRef) -> AssistantMessage:
+    """Print text deltas and return the final assistant message."""
+    stream_fn = client.bind(ref)
+    context = Context(messages=[UserMessage("会议改到哪天了？")])
+    async for event in stream_fn(context):
+        if isinstance(event, TextDelta):
+            print(event.text, end="", flush=True)
+        elif isinstance(event, StreamError):
+            raise event.error
+        elif isinstance(event, StreamDone):
+            print()
+            return event.message
+    raise ProtocolError("Stream ended without a terminal event")
+
+
+async def main() -> None:
+    """Inject a scripted response for the configured chat model."""
+    catalog = ModelCatalog.from_yaml("examples/models.yaml")
+    faux = FauxProvider(scripts={"chat": FauxChatScript(text="会议改到周六。")})
+    async with AIClient(catalog, providers={"faux": faux}) as client:
+        message = await show_reply(client, ModelRef("faux", "chat"))
+        assert message.content == "会议改到周六。"
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+### 调用本地模型
+
+下面的独立脚本使用 [示例目录](../../../examples/models.yaml) 中的四个本地服务。候选文档直接给出，查询向量仅展示维度。实际通过向量召回候选的代码见 [`news_search.py`](../../../examples/news_search.py)。
+
+```python
+"""Call the four local services with a small set of announcements."""
+
+import asyncio
+
+from agent_core.ai import (
+    AIClient,
+    BoolQuestion,
+    Context,
+    ModelRef,
+    RequestOptions,
+    UserMessage,
+)
+
+
+async def main() -> None:
+    """Rank announcements, assess the best match and answer the query."""
+    query = "会议改到哪天了？"
+    docs = ["周五开放报名。", "主办方公告称会议改至周六。"]
+    async with AIClient.from_yaml("examples/models.yaml") as client:
+        encoder = ModelRef("local-embedding", "news-encoder")
+        vectors = await client.embed(encoder, [query], purpose="query")
+        print("查询向量维度", vectors.dimensions)
+
+        ranker = ModelRef("local-rerank", "news")
+        ranked = await client.rerank(ranker, query, docs, top_k=1)
+        evidence = docs[ranked.results[0].index]
+        decision = await client.decide(
+            ModelRef("local-decision", "elephant"),
+            state={"query": query, "evidence": evidence},
+            questions={"enough": BoolQuestion("公告能否回答问题？")},
+        )
+        print(decision.answers["enough"])
+
+        context = Context(messages=[UserMessage(f"根据公告回答。{evidence}\n{query}")])
+        reply = await client.complete(
+            ModelRef("local-chat", "writer"),
+            context,
+            options=RequestOptions(reasoning="off", temperature=0),
+        )
+        print(reply.content)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+## 关键取舍
+
+### Chat 以事件流为基础
+
+`complete()` 内部消费同一条 `stream()`，因此两种调用方式共用工具参数拼接、停止原因判断和尾包用量处理。流式调用方可以提前展示文本，但必须等到终止事件才能判断整次请求的结果。
+
+| 事件 | 消费方式 |
+|---|---|
+| `StreamStart` | 表示一次尝试已建流。用 `attempt_id` 关联事件，建流后尚无有效输出时的重试可能产生新的开始事件 |
+| `TextStart / TextDelta / TextEnd` | 逐段显示 `TextDelta.text`。最终正文已经包含这些增量，避免再次追加 |
+| `ThinkingStart / ThinkingDelta / ThinkingEnd` | 推理内容单独保存在 `message.thinking`，与可见正文分开 |
+| `ToolCallStart / ToolCallDelta / ToolCallEnd` | 多个调用可以交错到达。按 `index` 区分参数片段。兼容服务可能先发参数、后补 ID 和名称，此时可能先看到 `ToolCallDelta` |
+| `StreamDone` | 从 `event.message` 读取最终消息、`stop_reason` 和 `usage`。即使流正常结束，输出也可能因长度限制被截断 |
+| `StreamError` | 从 `event.error` 读取分类错误，已收到的内容可从 `event.error.partial_message` 获取。`complete()` 会抛出该错误 |
+
+**工具执行必须等到整条消息完成。** 即使某个 `ToolCallEnd` 已带有合法 JSON，后续调用仍可能失败。仅在确认 `stop_reason == "tool_calls"` 后处理工具请求，检查 `parse_error` 并按工具的参数 schema 校验。禁止执行截断或失败流中的调用。续轮时将助手消息和对应的 `ToolResultMessage` 依次写回历史。同一批调用 ID 必须唯一，结果按原调用顺序紧随助手消息。
+
+OpenAI Chat 以已知的 `finish_reason` 确认结束。仅收到 `[DONE]` 而缺少结束原因会报告 `StreamInterruptedError`。未知结束原因或畸形增量会报告 `ProtocolError`。任务取消时关闭底层流并继续传播 `asyncio.CancelledError`。
+
+### 重试以有效输出为界
+
+OpenAI SDK 的自动重试已关闭。AI Layer 默认最多额外尝试两次，按连接错误、超时和 `RetryPolicy.retryable_status` 判断是否重试。**一旦交付有效输出，自动重放可能重复显示正文或混入另一组工具参数**，此时直接以 `StreamError` 结束。上层接管重试时使用 `stream_once()`。
+
+`RequestOptions.timeout` 以秒为单位，缺省采用 Provider 配置。Chat、Rerank 和 Decision 的请求与退避共享总预算，Embedding 各批次按同一截止时间计算剩余预算。配置错误可在建流前直接抛出，流内超时则通过 `StreamError.error` 报告 `APITimeoutError`。
+
+### 模型默认值与单次覆盖分开
+
+- **推理与采样**由 [Compat Profile](compat/qwen.py) 映射。例如 `qwen-thinking-toggle` 将 `"on"` 和 `"off"` 写入 `chat_template_kwargs.enable_thinking`。采样值按 profile 默认、模型默认、`sampling_by_reasoning`、`RequestOptions` 的顺序覆盖，保留显式的零。
+- **扩展参数**按路径合并。Chat 拒绝修改已有的不同值，包括模型配置里的普通扩展参数。其余三类允许单次覆盖普通扩展参数，协议管理字段必须与已生成的值一致。Embedding 的 `input` 和 `dimensions` 始终保留给适配器，不能通过 `extra_body` 注入。
+- **用量**保留服务实际报告的值。缺失字段用 `None` 表示，显式报告的零保留为 `0`。`input_tokens` 已含缓存命中部分，`output_tokens` 已含 `reasoning_tokens`，统计时避免重复相加。
+
+## 扩展与验证
+
+新增连接方式时在 [`providers/`](providers/) 实现工厂并注册 `ProviderSpec`。新增协议时在 [`api/`](api/) 实现相应的适配器并注册 `APISpec`。仅有推理字段或采样差异时，可用 [`register_compat()`](compat/__init__.py) 注册配置。注册模块需在加载模型目录前导入。
+
+用 [Faux](../../../tests/ai/test_faux.py) 测试上层如何消费事件。验证真实协议的请求体、SSE 顺序和异常处理时，使用 [MockTransport 用例](../../../tests/ai/test_openai_completions.py)。集成测试依赖本地服务，新闻库用例还需设置 `KVAGENT_NEWS_DSN`。检查跳过原因后再判断验收结果。
+
+```bash
+uv run pytest -q tests/ai
+uv run --extra news pytest -q -m integration -rs
+```

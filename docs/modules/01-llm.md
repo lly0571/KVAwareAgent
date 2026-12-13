@@ -1,10 +1,10 @@
 # 01 · AI Layer 与模型调用
 
-[模块索引](../README.md) · 拟放在 `ai/` · 设计稿，接口和示例均待实现
+[模块索引](../README.md) · [代码结构与 API](../../src/agent_core/ai/README.md) · [Phase 1 验收记录](../acceptance/phase1-ai-layer.md)
 
 AI Layer 为媒体写稿助手和 KVAwareAgent 提供同一套模型目录、Provider 工厂和协议适配器。调用者通过 **Provider 实例 ID 和模型配置 ID** 选定一条配置。模型层按配置中的后端模型名发送请求。[路由层](07-routing.md)决定选哪一个服务、何时放行以及失败后是否切换。
 
-先用 Chat 跑通工具循环，再加入 Embedding、Rerank 和 Decision。ASR 和 TTS 后续接入。[Agent Core](02-agent-core.md) 的循环只依赖 Chat 流。检索工具可以直接调用 Embedding 和 Rerank，媒体应用也可以独立调用 Decision，无需启动 Agent。
+当前已实现 Chat、Embedding、Rerank 和 Decision。ASR 和 TTS 后续接入。[Agent Core](02-agent-core.md) 的循环只依赖 Chat 流。检索工具可以直接调用 Embedding 和 Rerank，媒体应用也可以独立调用 Decision，无需启动 Agent。
 
 ## 1. 模块与依赖
 
@@ -108,7 +108,9 @@ Provider 类型同样查表：`openai-compatible`（SDK 客户端，`base_url` +
 
 已内置 `qwen-thinking-toggle`，并在 vLLM 上的 `Qwen4-35B-A3B` 验证：开关写入 `chat_template_kwargs.enable_thinking`，推理内容从 `delta.reasoning`（兼容 `reasoning_content`）读取，Qwen 模板会丢弃历史中的推理内容，因此默认不回传。`delta.reasoning` 是 vLLM 对 Qwen4 的扩展字段，不是 OpenAI 标准字段，适配器通过 `CompatProfile.reasoning_fields` 按顺序探测。DeepSeek 的 `reasoning_content` 回传和 OpenAI `reasoning_effort` 可按同一结构追加 profile。
 
-模型级 `extra_body` 与适配器生成的字段按路径合并：目标路径已是非字典值且新值不同即视为冲突，在发送前报 `ConfigError`；相等则放行。切换思考档位会改变输入模板，应用需用 `utils.serialize.context_digest(context, namespace=...)` 重新计算复用边界。
+Chat 的 `extra_body` 与适配器生成的字段按路径合并。目标路径已是非字典值且新值不同时，在发送前报 `ConfigError`。相等则放行。切换思考档位会改变输入模板，应用需用 `utils.serialize.context_digest(context, namespace=...)` 重新计算复用边界。
+
+Embedding、Rerank 和 Decision 也支持 `extra_body`。单次调用按路径覆盖模型默认的扩展参数，保留未覆盖的子字段。协议字段由适配器管理。例如，Embedding 的 `input` 和 `dimensions` 不能通过扩展参数注入，Rerank 的 `top_n` 由 `top_k` 决定，Decision 的 `state` 和 `questions` 不允许追加子字段。冲突会在发送前触发 `ConfigError`。Faux 在调用记录中保存合并后的扩展参数。
 
 ## 4. 六类调用接口
 
@@ -164,6 +166,8 @@ decision.answers["relevance"].score  # 期望档位，0 到 len(criteria) - 1
 
 `Context` 包含系统文本、有序工具定义和消息历史。工具请求与结果通过 `tool_call_id` 配对。序列化遵循 [Core 的稳定性约定](02-agent-core.md)，按实际使用的协议、模板与模型区分前缀。请求 ID 和时间不混入固定 Prompt。
 
+以下是单次成功建流后的典型事件顺序。当前 OpenAI 兼容适配器在建流后、有效输出前重试时可能再次发出 `StreamStart`。工具参数先于 ID 和名称到达时，也可能先出现 `ToolCallDelta`。
+
 ```text
 stream(context, options) → AsyncIterator[StreamEvent]
 StreamStart
@@ -173,10 +177,16 @@ StreamStart
   → StreamDone | StreamError
 ```
 
-事件是 `events.py` 中的冻结数据类，均携带 `attempt_id`。按索引分别拼接交错的工具参数，完整后解析 JSON：解析失败时 `ToolCall.arguments` 为空并设置 `parse_error`，`stop_reason="length"` 表示整批调用被截断。正常结束时 `StreamDone` 携带完整消息、停止原因和用量；`StreamError` 携带错误与 `attempts`，错误的 `partial_message` 保存已接收部分。每个事件流恰好以一个终止事件结束，重试的失败尝试不产生事件。取消通过任务取消传播：底层流在 `finally` 中关闭，`CancelledError` 原样抛出，已产出的事件仍然有效。部分参数永远不交给工具执行。
+事件是 `events.py` 中的冻结数据类，均携带 `attempt_id`。适配器按索引分别拼接交错的工具参数，完整后解析 JSON。解析失败时 `ToolCall.arguments` 为空并设置 `parse_error`。`stop_reason="length"` 表示整批调用被截断。禁止执行截断或解析失败的调用。
+
+消费到终点时，调用方收到一个终止事件。`StreamDone` 携带完整消息、停止原因和用量。`StreamError` 携带错误与 `attempts`，错误的 `partial_message` 保存已接收部分。任务取消时，适配器在 `finally` 中关闭底层流并原样抛出 `CancelledError`。
 
 - **用量**。完整输入包含缓存命中部分。分别保留 `input_tokens / output_tokens / cache_read_tokens / cache_write_tokens / reasoning_tokens / duration_ms`。vLLM 的 `prompt_tokens_details.cached_tokens / created_cache_tokens` 映射为缓存读写，`completion_tokens_details.reasoning_tokens` 已包含在 `output_tokens` 中，不再累加。流式响应中每包用量是累计值，缓存字段只在 `stream_options.include_usage` 的尾包出现，用 `merge_usage` 合并。缺失为 `None`，明确报告的零为零。
 - **事件**。首个有效增量包括工具参数或生成内容，排除空角色包。`StreamStart` 在后端接受请求（HTTP 200）后发出。路由排队时间另记。SDK 负责 SSE 解码，API 适配器处理协议终止标记、最终用量包和流内错误。
+- **流终止**。OpenAI Chat 必须返回已知的 `finish_reason`。仅收到 `[DONE]` 或连接正常关闭仍可能丢失内容。缺失结束原因时报告 `StreamInterruptedError`，未知值报告 `ProtocolError`。两种情况均保留部分消息，不发出 `ToolCallEnd` 或 `StreamDone`。
+- **流内错误**。无法解码的 SSE 或结构无效的增量通过 `StreamError` 报告 `ProtocolError`，保留此前收到的部分消息。服务返回的错误事件优先按明确的状态码分类，再识别已知错误类型。无法识别的服务拒绝默认不重试。
+- **工具历史**。同一条助手消息中的工具调用 ID 必须唯一。工具结果必须紧跟该消息，按调用顺序逐项回填。缺失、重复或乱序时在发送前报 `ConfigError`。
+- **总超时**。Chat、Rerank 和 Decision 的每次调用都有一个截止时间，覆盖请求、响应读取和所有重试等待。未指定 `RequestOptions.timeout` 时采用 Provider 默认值。Chat 消费事件期间超出预算时，适配器在下一次读取时报告 `APITimeoutError`，不会取消调用方的任务。
 - **重试**。SDK 客户端固定 `max_retries=0`，重试只由 AI Layer 的 `RetryExecutor` 执行，默认额外重试 2 次，指数退避有上限并带抖动，`Retry-After` 更长时遵从后者，总耗时受 `RequestOptions.timeout` 约束。仅当错误可重试（连接异常、超时、`RetryPolicy.retryable_status` 中的状态码）且尚未交付有效输出时重试；已交付增量后直接以 `StreamError` 结束。`stream_once()` 把 `max_retries` 置零，供 Router 接管重试与切换，保证每次推理只有一层执行重试。
 - **边界**。AI Layer 不选择节点、不读 SQLite、不执行工具。首批 Chat 适配器采用 OpenAI 兼容 SDK 与离线 Faux，后续按需增加 Responses、Anthropic 和 Google 协议。
 

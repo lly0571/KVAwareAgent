@@ -16,7 +16,7 @@
 
 | 阶段 | 交付与验证 |
 |---|---|
-| 1 · AI Layer（已完成） | [AI Layer](docs/modules/01-llm.md)（`src/agent_core/ai/`）：Chat、Embedding、Rerank、System One Decision 与离线 Faux，已通过本地四类模型及新闻检索端到端验收（示例见 [`examples/models.yaml`](examples/models.yaml) 与 [`examples/news_search.py`](examples/news_search.py)） |
+| 1 · AI Layer（已完成） | [代码结构与 API](src/agent_core/ai/README.md) · [模块设计](docs/modules/01-llm.md) · [验收记录](docs/acceptance/phase1-ai-layer.md)。支持 Chat、Embedding、Rerank、System One Decision 与离线 Faux，示例见 [模型配置](examples/models.yaml) 和 [新闻检索](examples/news_search.py) |
 | 2 · 最小 Agent | 基于已验证的 `client.bind(chat_ref)` 实现 [Agent Core](docs/modules/02-agent-core.md)、基础工具与示例 CLI |
 | 3 · 可复用内核 | 完善 [Prompt 与上下文](docs/modules/03-context.md)、[检索和编程工具](docs/modules/04-tools.md)、Skills 与 MCP。用第二个应用验证内核可独立使用 |
 | 4 · 运行时与基线 | 增加 [Session、SQLite](docs/modules/05-runtime.md) 和执行轨迹，在固定语料上测量任务质量、吞吐与长任务延迟 |
