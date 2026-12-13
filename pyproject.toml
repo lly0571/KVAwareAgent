@@ -33,6 +33,9 @@ integrations = [
     "mcp>=1.12,<2",
     "agent-client-protocol>=0.6,<1",
 ]
+news = [
+    "psycopg[binary]>=3.1,<4",
+]
 
 [dependency-groups]
 dev = [
@@ -42,12 +45,22 @@ dev = [
     "pytest-asyncio>=1,<2",
 ]
 
+[build-system]
+requires = ["hatchling>=1.25,<2"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_core"]
+
 [tool.ruff]
 target-version = "py312"
 line-length = 88
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I", "UP", "B", "ASYNC", "D"]
+# D105/D107: constructor and dunder arguments are documented in the class
+# docstring's Args section, as the Google style recommends.
+ignore = ["D105", "D107"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -61,11 +74,16 @@ docstring-code-format = true
 [tool.pyright]
 pythonVersion = "3.12"
 typeCheckingMode = "standard"
+# Pydantic discriminated unions narrow `type: str` to a Literal in subclasses.
+reportIncompatibleVariableOverride = false
 exclude = ["**/__pycache__", ".venv", ".local", "build", "dist"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 addopts = "--strict-markers"
+pythonpath = ["src", "."]
+testpaths = ["tests"]
 markers = [
     "integration: requires an external service, model, or GPU",
 ]
