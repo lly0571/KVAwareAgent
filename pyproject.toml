@@ -1,0 +1,71 @@
+[project]
+name = "kvawareagent"
+version = "0.1.0.dev0"
+description = "A Python agent runtime for KV-aware scheduling on self-hosted inference servers."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    # Model APIs, asynchronous streaming and synchronous integrations.
+    "openai>=2,<3",
+    "httpx>=0.28,<1",
+    "httpx-sse>=0.4,<1",
+    "requests>=2.32,<3",
+    # Model configuration and tool argument validation.
+    "pydantic>=2.10,<3",
+    "PyYAML>=6,<7",
+    "jsonschema>=4.23,<5",
+]
+
+[project.optional-dependencies]
+cli = [
+    "typer>=0.16,<1",
+    "rich>=13",
+    "prompt-toolkit>=3.0,<4",
+]
+runtime = [
+    "fastapi>=0.115,<1",
+    "uvicorn[standard]>=0.34,<1",
+    "sqlalchemy[asyncio]>=2.0,<3",
+    "aiosqlite>=0.20,<1",
+    "prometheus-client>=0.21,<1",
+]
+integrations = [
+    "mcp>=1.12,<2",
+    "agent-client-protocol>=0.6,<1",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.14,<1",
+    "pyright>=1.1.400,<2",
+    "pytest>=8.3,<10",
+    "pytest-asyncio>=1,<2",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B", "ASYNC", "D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["D100", "D101", "D102", "D103", "D104"]
+
+[tool.ruff.format]
+docstring-code-format = true
+
+[tool.pyright]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+exclude = ["**/__pycache__", ".venv", ".local", "build", "dist"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+addopts = "--strict-markers"
+markers = [
+    "integration: requires an external service, model, or GPU",
+]

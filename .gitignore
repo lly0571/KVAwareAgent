@@ -1,0 +1,28 @@
+# Local notes, plans and credentials
+/.local/
+/plans/
+.env
+.env.*
+!.env.example
+
+# Python development
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+/build/
+/dist/
+
+# Local sessions and raw evaluation traces
+/.kvagent/
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+/evals/reports/**/trace.jsonl
