@@ -81,4 +81,7 @@ async def client() -> AsyncIterator[AIClient]:
 @pytest.fixture
 def dsn() -> str:
     """News database DSN from the environment (skips when unset)."""
+    pytest.importorskip(
+        "psycopg", reason="install the news extra with uv sync --locked --extra news"
+    )
     return news_dsn()

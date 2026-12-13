@@ -29,9 +29,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-import psycopg
-from psycopg.rows import dict_row
-
 from agent_core.ai import (
     AIClient,
     BoolAnswer,
@@ -156,6 +153,9 @@ async def search_chunks(
     Raises:
         psycopg.Error: 连接或查询失败。
     """
+    import psycopg
+    from psycopg.rows import dict_row
+
     literal = "[" + ",".join(f"{x:.6f}" for x in vector) + "]"
     async with await psycopg.AsyncConnection.connect(dsn, connect_timeout=10) as conn:
         await conn.execute("SET default_transaction_read_only = on")
@@ -186,6 +186,9 @@ async def load_news(dsn: str, news_ids: Sequence[str]) -> dict[str, dict[str, An
     """
     if not news_ids:
         return {}
+    import psycopg
+    from psycopg.rows import dict_row
+
     async with await psycopg.AsyncConnection.connect(dsn, connect_timeout=10) as conn:
         await conn.execute("SET default_transaction_read_only = on")
         async with conn.cursor(row_factory=dict_row) as cur:
