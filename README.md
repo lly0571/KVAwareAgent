@@ -2,7 +2,7 @@
 
 面向自托管推理的 Python Agent 运行时，探索如何在有限的 GPU KV Cache 下并发执行多轮工具任务。
 
-**项目状态** · 设计阶段。仓库目前包含问题记录、模块设计和评测计划，尚无可运行版本。
+**项目状态** · Phase 1（AI Layer）已完成实现并通过本地四类模型与新闻检索链路验收；Agent Core 与示例 CLI 为下一阶段目标。
 
 ## 为什么做这个项目
 
@@ -16,10 +16,11 @@
 
 | 阶段 | 交付与验证 |
 |---|---|
-| 1 · 最小 Agent | 先实现 [Chat 适配器](docs/modules/01-llm.md) 和 [Agent Core](docs/modules/02-agent-core.md)，通过 CLI 跑通真实模型、工具调用和结果回填 |
-| 2 · 可复用内核 | 完善 [Prompt 与上下文](docs/modules/03-context.md)、[检索和编程工具](docs/modules/04-tools.md)、Skills 与 MCP。用第二个应用验证内核可独立使用 |
-| 3 · 运行时与基线 | 增加 [Session、SQLite](docs/modules/05-runtime.md) 和执行轨迹，在固定语料上测量任务质量、吞吐与长任务延迟 |
-| 4 · 单卡调度 | 对比直通、固定并发、水位限流、token 预算和 [Agent 感知准入](docs/modules/06-admission.md)，单独报告短会话的缓存命中率 |
-| 5 · 扩展接入 | 在单卡实验之后增加 [跨节点路由](docs/modules/07-routing.md)、可选云端和 [WebUI、ACP、MCP 导出](docs/modules/08-interfaces.md) |
+| 1 · AI Layer（已完成） | [AI Layer](docs/modules/01-llm.md)（`src/agent_core/ai/`）：Chat、Embedding、Rerank、System One Decision 与离线 Faux，已通过本地四类模型及新闻检索端到端验收（示例见 [`examples/models.yaml`](examples/models.yaml) 与 [`examples/news_search.py`](examples/news_search.py)） |
+| 2 · 最小 Agent | 基于已验证的 `client.bind(chat_ref)` 实现 [Agent Core](docs/modules/02-agent-core.md)、基础工具与示例 CLI |
+| 3 · 可复用内核 | 完善 [Prompt 与上下文](docs/modules/03-context.md)、[检索和编程工具](docs/modules/04-tools.md)、Skills 与 MCP。用第二个应用验证内核可独立使用 |
+| 4 · 运行时与基线 | 增加 [Session、SQLite](docs/modules/05-runtime.md) 和执行轨迹，在固定语料上测量任务质量、吞吐与长任务延迟 |
+| 5 · 单卡调度 | 对比直通、固定并发、水位限流、token 预算和 [Agent 感知准入](docs/modules/06-admission.md)，单独报告短会话的缓存命中率 |
+| 6 · 扩展接入 | 在单卡实验之后增加 [跨节点路由](docs/modules/07-routing.md)、可选云端和 [WebUI、ACP、MCP 导出](docs/modules/08-interfaces.md) |
 
 [架构与模块索引](docs/README.md) · [对照实验与指标口径](docs/modules/09-evaluation.md)

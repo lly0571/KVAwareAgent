@@ -10,12 +10,15 @@ AI Layer 为媒体写稿助手和 KVAwareAgent 提供同一套模型目录、Pro
 
 | 模块 | 职责 |
 |---|---|
-| `models.py` | 定义模型引用、分能力配置和只收录用户已配置模型的目录。提供列举、按能力过滤、精确解析 |
-| `providers/` | `AutoProvider.from_config` 按 Provider 类型查找注册的工厂函数，构造服务实例。工厂负责认证、客户端复用和关闭 |
-| `api/` | 按 `api` 标识查找适配器。每个注册项声明调用能力和配置类型，适配器转换请求、流式增量、结果和错误 |
-| `compat/` | 常用开源模型的兼容配置与必要的转换逻辑，覆盖推理控制、历史回传、用量字段等差异 |
-| `transport/` | HTTP 生命周期、超时、取消、SSE 解码和独立重试策略。SDK 能正确解码的流直接复用，原生 HTTP 路径共享 SSE 解码器 |
-| `types.py / events.py` | 定义各能力的请求、结果、用量与事件，隔离第三方 SDK 类型 |
+| `client.py` | `AIClient`：加载目录、懒建 Provider、按能力分派到适配器。`complete / stream / stream_once / bind / embed / rerank / decide` |
+| `models.py` | Pydantic 校验的 Provider 与分能力模型配置，以及 `ModelCatalog`。目录按注册项选择配置类型并记录能力，提供列举、过滤和精确解析 |
+| `registry.py` | `API_REGISTRY` 与 `PROVIDER_REGISTRY`，以及四类适配器的 `Protocol`。Provider 类型与 API 协议分开注册 |
+| `providers/` | `openai-compatible`、`jina`、`typesafe` 与离线 `faux` 的工厂。工厂负责认证（`api_key_env`）、客户端复用和关闭 |
+| `api/` | `openai_completions`、`openai_embeddings`、`jina_rerank`、`typesafe_system_one`。每个适配器转换请求、流式增量、结果和错误，SDK 类型止于 `api/` |
+| `compat/` | `CompatProfile` 把 reasoning 档位映射为后端字段，并提供采样联动。已内置 `qwen-thinking-toggle` |
+| `transport/` | `HttpTransport`（HTTPX 客户端、总超时预算、JSON 解析）、`RetryExecutor`（有上限的指数退避、`Retry-After`、截止时间）与统一错误分类 |
+| `types.py / events.py / errors.py` | 统一消息、请求选项、结果、用量、事件与错误层次，隔离第三方 SDK 类型 |
+| `utils/` | `serialize.py` 确定性上下文序列化与前缀摘要；`usage.py` 用量合并（缺失为 `None`，推理 token 不重复累加） |
 
 Provider 类型与 API 协议分开注册。一个 Provider 可以同时提供对话、向量和重排接口，不同 Provider 也可以共用同一个 Chat 协议。工厂接收已校验的配置，避免向所有构造函数透传同一组参数。未知协议、能力不符、重复注册或缺少必需凭证时明确报错。
 
@@ -74,15 +77,20 @@ providers:
 
 每个 `api` 注册项对应一种调用能力。加载目录时，系统根据注册项选择配置类型并校验参数，将能力记录为只读属性，供目录筛选和调用前检查。用户只填写 `api`。
 
-| `api` | 调用能力 | 配置类型 |
-|---|---|---|
-| `openai-completions` | Chat | `ChatModelConfig` |
-| `openai-responses` | Chat | `ChatModelConfig` |
-| `openai-embeddings` | Embedding | `EmbeddingModelConfig` |
+| `api` | 调用能力 | 配置类型 | 状态 |
+|---|---|---|---|
+| `openai-completions` | Chat | `ChatModelConfig` | 已实现 |
+| `openai-embeddings` | Embedding | `EmbeddingModelConfig` | 已实现 |
+| `jina-rerank` | Rerank | `RerankModelConfig` | 已实现 |
+| `typesafe-system-one` | Decision | `DecisionModelConfig` | 已实现 |
+| `faux-chat / faux-embedding / faux-rerank / faux-decision` | 同名能力 | 对应配置类型 | 离线测试替身 |
+| `openai-responses` | Chat | `ChatModelConfig` | 后续 |
 
 例如，对 `ModelRef("retrieval", "news-encoder")` 调用 `complete()` 会在发请求前报错，因为该配置提供 Embedding 能力。若同一个后端模型可通过不同协议调用，可分别配置多个 `model_id`，共用同一个 `model` 值。
 
-工具调用、推理档位等特性取决于具体模型和部署，仍由模型配置或兼容配置声明。`extra_body` 随模型保存，`temperature / top_p / top_k` 是 Chat 模型默认采样配置。向量维度、重排限制或语音格式只出现在适用的配置中。单次调用可以覆盖允许的参数，不能修改目录里的原始配置。
+Provider 类型同样查表：`openai-compatible`（SDK 客户端，`base_url` + 可选 `api_key_env`）、`jina`、`typesafe` 与 `faux`。缺少 `api_key_env` 指定的环境变量时构造 Provider 报 `AuthenticationError`；两者都未配置时按本地无密钥服务处理。
+
+工具调用、推理档位等特性取决于具体模型和部署，仍由模型配置或兼容配置声明。`extra_body` 随模型保存，`temperature / top_p / top_k` 是 Chat 模型默认采样配置。向量维度（`dimensions`）、查询/文档指令（`query_instruction / document_instruction`）与批大小只出现在 Embedding 配置中，`max_documents` 只出现在 Rerank 配置中，`supports_instructions` 只出现在 Decision 配置中。单次调用通过 `RequestOptions` 覆盖允许的参数，`None` 表示沿用默认，显式零值保留，且不能修改目录里的原始配置。
 
 ## 3. Reasoning 与开源模型适配
 
@@ -98,18 +106,20 @@ providers:
 
 沿用 `ModelRef(provider_id="local", model_id="writer")`，若本轮覆盖 `reasoning=off`，得到 `temperature=0.7, top_p=0.8, top_k=20`。若本轮还指定 `temperature=0`，最终值为零。下一轮没有覆盖时恢复模型默认。适配器负责将 `top_k` 等扩展字段放入实际请求所需的位置。
 
-首批候选包括带思考开关的 Qwen 部署和使用独立推理字段的 DeepSeek 部署。按具体服务、模型版本与模板验证后启用，用户可显式选择兼容配置。不能只靠模型名称子串决定行为。模型级 `extra_body` 与适配器生成的字段按路径合并，若与受管参数冲突则在发送前报错。切换思考档位若改变了输入模板，需通知应用重新计算复用边界。
+已内置 `qwen-thinking-toggle`，并在 vLLM 上的 `Qwen4-35B-A3B` 验证：开关写入 `chat_template_kwargs.enable_thinking`，推理内容从 `delta.reasoning`（兼容 `reasoning_content`）读取，Qwen 模板会丢弃历史中的推理内容，因此默认不回传。`delta.reasoning` 是 vLLM 对 Qwen4 的扩展字段，不是 OpenAI 标准字段，适配器通过 `CompatProfile.reasoning_fields` 按顺序探测。DeepSeek 的 `reasoning_content` 回传和 OpenAI `reasoning_effort` 可按同一结构追加 profile。
+
+模型级 `extra_body` 与适配器生成的字段按路径合并：目标路径已是非字典值且新值不同即视为冲突，在发送前报 `ConfigError`；相等则放行。切换思考档位会改变输入模板，应用需用 `utils.serialize.context_digest(context, namespace=...)` 重新计算复用边界。
 
 ## 4. 六类调用接口
 
-共享模型引用、请求 ID、取消、超时、错误分类和可选用量。每类能力独立定义输入与输出。下表为拟议 Python 接口，省略通用请求选项。
+共享模型引用、请求 ID、取消、超时、错误分类和可选用量。每类能力独立定义输入与输出。
 
-| 能力 | 接口 | 结果与关键约束 | 阶段 |
+| 能力 | 接口 | 结果与关键约束 | 状态 |
 |---|---|---|---|
-| Chat | `stream(ref, context)`、`complete(ref, context)` | 助手消息事件或完整消息，支持工具、推理与停止原因 | 最小 Agent |
-| Embedding | `embed(ref, texts, purpose)` | 向量按输入顺序返回，校验条数和维度。`purpose` 区分 query 与 document，按模型设置指令 | 首版扩展 |
-| Rerank | `rerank(ref, query, documents, top_k)` | 返回原文档索引及分数，校验索引边界。这里的 `top_k` 为返回条数，与 Chat 采样无关 | 首版扩展 |
-| Decision | `decide(ref, state, questions)` | 按问题 ID 返回类型化结果，校验问题集合、答案类型及概率范围 | 首版扩展 |
+| Chat | `stream(ref, context)`、`stream_once(ref, context)`、`complete(ref, context)` | 助手消息事件或完整消息，支持工具、推理与停止原因；`stream_once` 关闭重试 | 已实现 |
+| Embedding | `embed(ref, texts, purpose="document")` | 向量按输入顺序返回，按 `batch_size` 分批并校验条数、索引与维度。`purpose` 区分 query 与 document，按模型指令加前缀 | 已实现 |
+| Rerank | `rerank(ref, query, documents, top_k=None)` | 返回原文档索引及分数，按分数降序。校验索引越界、重复结果与返回条数。这里的 `top_k` 为返回条数，与 Chat 采样无关 | 已实现 |
+| Decision | `decide(ref, state, questions)` | 按问题 ID 返回类型化结果，校验问题集合、答案类型及概率范围 | 已实现 |
 | ASR | `transcribe(ref, audio, options)` | 转写文本，按后端能力提供语言、分段和时间戳 | 后续 |
 | TTS | `synthesize(ref, text, options)` | 音频字节或音频块流，标注编码和采样率 | 后续 |
 
@@ -117,25 +127,38 @@ providers:
 
 参考 Pi 的 `ClassifierContext`、`ClassifierResult` 和 System One 适配方式。将状态与问题分开提交，允许在一次调用中对同一份材料提出多个问题。System One 是可接入的协议之一，应用只依赖 Decision 类型。
 
-```json
-{
-  "state": {"claim": "会议将于周五举行", "evidence": "主办方公告称会议改至周六。"},
-  "questions": {
-    "relation": {
-      "type": "choice",
-      "instructions": "判断材料与说法的关系。",
-      "criteria": {"support": "支持", "conflict": "矛盾", "unknown": "信息不足"}
+```python
+decision = await client.decide(
+    decision_ref,
+    state={"claim": "会议将于周五举行", "evidence": "主办方公告称会议改至周六。"},
+    questions={
+        "relation": ChoiceQuestion(
+            instructions="判断材料与说法的关系。",
+            criteria={"support": "支持", "conflict": "矛盾", "unknown": "信息不足"},
+        ),
+        "review": BoolQuestion(instructions="判断是否需要人工复核。"),
+        "relevance": ScoreQuestion(
+            instructions="证据与说法的相关程度。",
+            criteria=["无关", "部分相关", "高度相关"],
+        ),
     },
-    "review": {
-      "type": "bool",
-      "instructions": "判断是否需要人工复核。",
-      "criteria": {"true": "存在冲突或证据不足", "false": "证据充分且一致"}
-    }
-  }
-}
+)
+decision.answers["relation"].choice  # "conflict"
+decision.answers["review"].probability  # P(true)
+decision.answers["relevance"].score  # 期望档位，0 到 len(criteria) - 1
 ```
 
-`choice` 返回候选项、概率分布和置信度，`bool` 返回为真的概率，`score` 根据有序评分标准返回分数和置信度。应用定义复核阈值和后续动作。缺少答案、未知选项或服务拒答时返回明确错误，保留已有用量。禁止将失败当作否定答案。
+`ChoiceAnswer` 返回选中项、概率分布和置信度，`BoolAnswer` 返回为真的概率，`ScoreAnswer` 根据有序评分标准返回期望分数、各档概率与置信度。应用定义复核阈值和后续动作。缺少答案、未知选项或服务拒答时抛出 `ProtocolError` / `ServiceRefusalError`，保留已有用量。禁止将失败当作否定答案。
+
+`typesafe-system-one` 适配器向 `POST {base_url}/systemone` 发送一次请求，协议映射已在 `elephant-1-w4a16` 上确认：
+
+| 公共类型 | 协议 `type` | `criteria` 形状 | 响应字段 |
+|---|---|---|---|
+| `ChoiceQuestion` | `choice` | 对象 `{选项: 说明}`，布尔键转为 `"true"/"false"` 再映射回来 | `choice`、`probabilities`、`confidence` |
+| `BoolQuestion` | `noul` | `{}` 或仅含 `true`/`false` 键的对象，其他键在发请求前报错 | `noul`（为真的概率）、`probabilities{yes,no}`、`confidence` |
+| `ScoreQuestion` | `score` | 有序列表，最低档在前；对象会被服务拒绝 | `score`（期望档位）、`legend`、`probabilities{"0".."n-1"}`、`confidence` |
+
+响应还携带 `id`（`decision-<request_id>`）、`usage{input_tokens,output_tokens}` 与可选 `diagnostics`。Elephant 使用固定提示词，拒绝请求级 `instructions`（HTTP 400 "this model reads a fixed prompt"），因此示例配置设置 `supports_instructions: false`，传入 `instructions` 时在发请求前报 `ConfigError`。服务 4xx 统一转为 `ServiceRefusalError`，5xx 与连接错误走可重试路径。
 
 ## 5. Chat 事件与请求生命周期
 
@@ -143,19 +166,25 @@ providers:
 
 ```text
 stream(context, options) → AsyncIterator[StreamEvent]
-Start → (TextDelta | ThinkingDelta | ToolCallDelta)* → Done | Error
+StreamStart
+  → (TextStart → TextDelta* → TextEnd
+    | ThinkingStart → ThinkingDelta* → ThinkingEnd
+    | ToolCallStart → ToolCallDelta* → ToolCallEnd)*
+  → StreamDone | StreamError
 ```
 
-上式省略内容块起止事件。按索引分别拼接交错的工具参数，完整后解析 JSON。正常结束时 `Done` 携带完整消息、停止原因和用量。`Error` 附可重试标识和已接收部分。取消时关闭底层流，通知调用者。部分参数永远不交给工具执行。
+事件是 `events.py` 中的冻结数据类，均携带 `attempt_id`。按索引分别拼接交错的工具参数，完整后解析 JSON：解析失败时 `ToolCall.arguments` 为空并设置 `parse_error`，`stop_reason="length"` 表示整批调用被截断。正常结束时 `StreamDone` 携带完整消息、停止原因和用量；`StreamError` 携带错误与 `attempts`，错误的 `partial_message` 保存已接收部分。每个事件流恰好以一个终止事件结束，重试的失败尝试不产生事件。取消通过任务取消传播：底层流在 `finally` 中关闭，`CancelledError` 原样抛出，已产出的事件仍然有效。部分参数永远不交给工具执行。
 
-- **用量**。完整输入包含缓存命中部分。分别保留 `input_tokens / output_tokens / cache_read_tokens / cache_write_tokens / reasoning_tokens`，将不同后端的口径转为一致定义。已计入输出的推理 token 不重复累加。缺失为 `null`，明确报告的零为零。语音等能力可另报时长或字符数。估算与实测分开。
-- **事件**。首个有效增量包括工具参数或生成内容，排除空角色包。路由排队时间另记。SSE 解码器只负责分帧，API 适配器处理协议终止标记、最终用量包和流内错误。
-- **重试**。单次执行对应一个 `attempt_id`。直连使用默认重试执行器，KVAwareAgent 由路由器接管，共用重试判定并关闭底层隐式重试。仅允许在尚未交付有效输出、错误可重试且未超时的情况下重试。已有部分输出时禁止自动切换。
+- **用量**。完整输入包含缓存命中部分。分别保留 `input_tokens / output_tokens / cache_read_tokens / cache_write_tokens / reasoning_tokens / duration_ms`。vLLM 的 `prompt_tokens_details.cached_tokens / created_cache_tokens` 映射为缓存读写，`completion_tokens_details.reasoning_tokens` 已包含在 `output_tokens` 中，不再累加。流式响应中每包用量是累计值，缓存字段只在 `stream_options.include_usage` 的尾包出现，用 `merge_usage` 合并。缺失为 `None`，明确报告的零为零。
+- **事件**。首个有效增量包括工具参数或生成内容，排除空角色包。`StreamStart` 在后端接受请求（HTTP 200）后发出。路由排队时间另记。SDK 负责 SSE 解码，API 适配器处理协议终止标记、最终用量包和流内错误。
+- **重试**。SDK 客户端固定 `max_retries=0`，重试只由 AI Layer 的 `RetryExecutor` 执行，默认额外重试 2 次，指数退避有上限并带抖动，`Retry-After` 更长时遵从后者，总耗时受 `RequestOptions.timeout` 约束。仅当错误可重试（连接异常、超时、`RetryPolicy.retryable_status` 中的状态码）且尚未交付有效输出时重试；已交付增量后直接以 `StreamError` 结束。`stream_once()` 把 `max_retries` 置零，供 Router 接管重试与切换，保证每次推理只有一层执行重试。
 - **边界**。AI Layer 不选择节点、不读 SQLite、不执行工具。首批 Chat 适配器采用 OpenAI 兼容 SDK 与离线 Faux，后续按需增加 Responses、Anthropic 和 Google 协议。
 
 ## 6. 验收
 
-1. 不同实例下的同名配置解析到各自的服务。同一实例内指向同一后端模型的两套配置各自保留默认参数。未知配置 ID、跨能力调用或不支持的推理档位均在发请求前失败。
-2. 对开源模型建立请求快照，覆盖推理开关、档位与预算、零温度覆盖、扩展字段冲突及工具续轮状态回传。并发请求互不污染配置。
-3. 用录制片段覆盖多工具交错、截断参数、最后一包才有用量、反馈缺失、取消和断流。每次尝试最多交付一个终止结果。
-4. 用固定样例核对向量批次顺序、重排索引和 Decision 的三类结果。至少跑通一次检索、重排、证据判定、生成答案的组合任务，分别记录各能力用量。
+离线测试位于 `tests/ai/`，真实服务与新闻库测试位于 `tests/integration/`（`@pytest.mark.integration`）。执行结果、各阶段耗时与用量见 [Phase 1 验收记录](../acceptance/phase1-ai-layer.md)。
+
+1. 不同实例下的同名配置解析到各自的服务。同一实例内指向同一后端模型的两套配置各自保留默认参数。未知配置 ID、跨能力调用或不支持的推理档位均在发请求前失败。`tests/ai/test_config_registry.py`
+2. 对开源模型建立请求快照，覆盖推理开关、档位与预算、零温度覆盖、扩展字段冲突及工具续轮状态回传。并发请求互不污染配置。`tests/ai/test_openai_completions.py`
+3. 用录制片段覆盖多工具交错、截断参数、最后一包才有用量、反馈缺失、取消和断流。每次尝试最多交付一个终止结果。`tests/ai/test_openai_completions.py`、`tests/ai/test_transport_retry.py`
+4. 用固定样例核对向量批次顺序、重排索引和 Decision 的三类结果。至少跑通一次检索、重排、证据判定、生成答案的组合任务，分别记录各能力用量。`tests/ai/test_embeddings.py`、`tests/ai/test_rerank.py`、`tests/ai/test_decision.py`、`tests/integration/`
