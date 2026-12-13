@@ -1,0 +1,85 @@
+# 本地模型目录示例：四类能力均指向本机服务。
+#
+# 复制为 models.yaml 后按需修改。密钥只从环境变量读取（api_key_env），
+# 本地服务允许无密钥访问，所以这里不配置认证。
+#
+# provider_id 与 model_id 由使用者命名；model 是实际发送给服务的模型名；
+# api 决定调用能力。能力不从模型名推断。
+
+providers:
+  local-chat:
+    type: openai-compatible
+    base_url: http://localhost:18001/v1
+    timeout: 600
+    models:
+      # 默认开启思考，适合需要推理的写稿与检索总结。
+      writer:
+        model: Qwen4-35B-A3B-NVFP4
+        api: openai-completions
+        profile: qwen-thinking-toggle
+        context_window: 460000
+        max_output_tokens: 4096
+        reasoning:
+          supported: ["off", "on"]
+          default: "on"
+        # 采样默认值来自 qwen-thinking-toggle：on → 0.6/0.95/20，off → 0.7/0.8/20。
+        # 这里只列模型级覆盖，单次调用可再覆盖且不污染配置。
+        extra_body:
+          repetition_penalty: 1.0
+
+      # 同一后端模型的第二套配置：关闭思考、确定性采样，用于工具路由与分类。
+      fast:
+        model: Qwen4-35B-A3B-NVFP4
+        api: openai-completions
+        profile: qwen-thinking-toggle
+        reasoning:
+          supported: ["off", "on"]
+          default: "off"
+        temperature: 0
+        top_p: 1
+        top_k: 1
+
+  local-embedding:
+    type: openai-compatible
+    base_url: http://localhost:18000/v1
+    models:
+      # 新闻库向量列为 halfvec(2560)，与模型原生维度一致。
+      # 服务端不支持 dimensions 参数（非 Matryoshka），这里只用于校验输出。
+      news-encoder:
+        model: Qwen3-Embedding-4B-c6172-merged
+        api: openai-embeddings
+        dimensions: 2560
+        batch_size: 16
+        # 沿用媒体项目的查询指令；document 侧不加前缀。
+        query_instruction: "Instruct: 请根据给出的查询检索最相关的新闻文本。\nQuery:"
+
+  local-rerank:
+    type: jina
+    base_url: http://localhost:18002/v1
+    models:
+      news:
+        model: jina-reranker-v3.5
+        api: jina-rerank
+        max_documents: 64
+
+  local-decision:
+    type: typesafe
+    base_url: http://localhost:8000/v1
+    models:
+      # Elephant 使用固定提示词，不接受请求级 instructions。
+      elephant:
+        model: elephant-1-w4a16
+        api: typesafe-system-one
+        supports_instructions: false
+
+  # 离线测试用：响应由程序脚本化注入，见 providers.faux.FauxProvider。
+  faux:
+    type: faux
+    models:
+      chat:
+        model: faux-chat
+        api: faux-chat
+      embed:
+        model: faux-embedding
+        api: faux-embedding
+        dimensions: 3
