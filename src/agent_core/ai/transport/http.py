@@ -10,6 +10,7 @@ request timeout and retry policy, and parses JSON responses.
 
 from __future__ import annotations
 
+import asyncio
 import email.utils
 import random
 import time
@@ -230,9 +231,7 @@ class HttpTransport:
     ) -> Any:
         """Send a JSON request and return the parsed JSON response.
 
-        Retries follow ``policy``. The call ``timeout`` is a total budget
-        across attempts; the provider default is otherwise applied per
-        attempt.
+        The call timeout or provider default covers all attempts and waits.
 
         Args:
             method: HTTP method.
@@ -251,15 +250,13 @@ class HttpTransport:
         """
         retry_policy = policy or DEFAULT_RETRY_POLICY
         executor = self._executor_for(retry_policy)
-        default = default_timeout or self._default_timeout
-        deadline: float | None = None
-        total = default
+        total = self._default_timeout if default_timeout is None else default_timeout
         if options is not None and options.timeout is not None:
             total = options.timeout
-            deadline = self._now() + total
+        deadline = self._now() + total
 
         async def attempt(index: int) -> Any:
-            remaining = total if deadline is None else deadline - self._now()
+            remaining = deadline - self._now()
             if remaining <= 0:
                 raise APITimeoutError(
                     f"Request deadline exceeded before attempt {index + 1}"
@@ -272,7 +269,15 @@ class HttpTransport:
                 raise error_for_exception(exc) from exc
             return self._handle(response, retry_policy.retryable_status)
 
-        return await executor.run(attempt, deadline=deadline)
+        # HTTPX limits individual I/O operations. Bound the whole retry loop too.
+        try:
+            async with asyncio.timeout(total):
+                result = await executor.run(attempt, deadline=deadline)
+        except TimeoutError as exc:
+            raise APITimeoutError("HTTP request deadline exceeded", cause=exc) from exc
+        if self._now() >= deadline:
+            raise APITimeoutError("HTTP request deadline exceeded")
+        return result
 
     def _handle(
         self, response: httpx.Response, retryable_status: frozenset[int]

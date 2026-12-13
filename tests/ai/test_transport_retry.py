@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import email.utils
 import time
 
@@ -287,3 +288,70 @@ async def test_http_transport_closes_owned_client_idempotently() -> None:
     await transport.close()
     assert transport.client.is_closed
     await transport.close()
+
+
+@pytest.mark.parametrize(
+    "provider_timeout, options, total",
+    [(None, None, 2.5), (3.0, None, 3.0), (1.0, RequestOptions(timeout=2.5), 2.5)],
+)
+async def test_http_default_budget_covers_requests_and_retry_after(
+    provider_timeout, options, total
+):
+    clock = _FakeClock()
+    timeouts = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        timeouts.append(request.extensions["timeout"]["read"])
+        clock.t += 0.5
+        return httpx.Response(
+            429, json={"message": "busy"}, headers={"retry-after": "1"}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as client:
+        transport = HttpTransport(
+            client=client, timeout=2.5, sleep=clock.sleep, now=clock.now
+        )
+        with pytest.raises(RateLimitError):
+            await transport.request_json(
+                "POST",
+                "/x",
+                json_body={},
+                options=options,
+                default_timeout=provider_timeout,
+            )
+    assert timeouts == [total, total - 1.5]
+    assert clock.t == 102.0
+
+
+@pytest.mark.parametrize("slow_phase", ["request", "backoff"])
+async def test_http_default_budget_interrupts_waits(slow_phase):
+    calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if slow_phase == "request":
+            await asyncio.sleep(0.3)
+            return httpx.Response(200, json={})
+        return httpx.Response(503, json={"message": "busy"})
+
+    async def slow_sleep(delay: float) -> None:
+        await asyncio.sleep(0.3)
+        pytest.fail("Backoff outlived the request deadline")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as client:
+        transport = HttpTransport(client=client, sleep=slow_sleep)
+        with pytest.raises(APITimeoutError):
+            await transport.request_json(
+                "POST",
+                "/x",
+                json_body={},
+                options=RequestOptions(),
+                default_timeout=0.1,
+                policy=RetryPolicy(base_delay=0.01),
+            )
+    assert calls == 1
