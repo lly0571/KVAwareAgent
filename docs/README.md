@@ -9,7 +9,7 @@ KVAwareAgent 是面向个人自托管推理的 Python Agent 运行时。用户�
 | 模块 | 负责的决定 |
 |---|---|
 | [01 · AI Layer 与模型调用](modules/01-llm.md) | 如何选择 Provider 与模型、配置 reasoning，以及调用 Chat、Embedding、Rerank 和 Decision（已实现，见 [Phase 1 验收记录](acceptance/phase1-ai-layer.md)）。ASR 与 TTS 后置 |
-| [02 · Agent Core](modules/02-agent-core.md) | 模型、工具、用户插话和取消如何组成一次完整运行 |
+| [02 · Agent Core](modules/02-agent-core.md) | 为什么采用顺序循环与显式阶段，如何并行执行工具、处理取消和超窗、按完整轮次恢复会话 |
 | [03 · Prompt 与上下文](modules/03-context.md) | 如何保留 Pi 的 Prompt、组装 Skills、稳定前缀和执行 Compact |
 | [04 · 工具与 MCP](modules/04-tools.md) | 研究与编程工具各自暴露什么能力，如何共享外部工具连接 |
 | [05 · 会话与 SQLite](modules/05-runtime.md) | 谁持有执行状态，哪些信息需要保存，何时回收资源 |

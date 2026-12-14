@@ -768,6 +768,7 @@ dependencies = [
     { name = "openai" },
     { name = "pydantic" },
     { name = "pyyaml" },
+    { name = "referencing" },
     { name = "requests" },
 ]
 
@@ -811,6 +812,7 @@ requires-dist = [
     { name = "prompt-toolkit", marker = "extra == 'cli'", specifier = ">=3.0,<4" },
     { name = "pydantic", specifier = ">=2.10,<3" },
     { name = "pyyaml", specifier = ">=6,<7" },
+    { name = "referencing", specifier = ">=0.28.4,<1" },
     { name = "requests", specifier = ">=2.32,<3" },
     { name = "rich", marker = "extra == 'cli'", specifier = ">=13" },
     { name = "sqlalchemy", extras = ["asyncio"], marker = "extra == 'runtime'", specifier = ">=2.0,<3" },

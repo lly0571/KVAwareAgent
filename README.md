@@ -2,7 +2,7 @@
 
 面向自托管推理的 Python Agent 运行时，探索如何在有限的 GPU KV Cache 下并发执行多轮工具任务。
 
-**项目状态** · Phase 1（AI Layer）已完成实现并通过本地四类模型验收。Agent Core 与示例 CLI 为下一阶段目标。
+**项目状态** · Phase 1（AI Layer）已完成实现并通过本地四类模型验收。Phase 2 的首个有界多轮 Agent Loop 已实现：流式回答、串行工具调用与回填、截断/断流/取消处理和轮次上限已用离线 Faux 验证。并行工具、上下文管理、会话持久化与示例 CLI 待后续步骤。
 
 ## 为什么做这个项目
 
@@ -17,7 +17,7 @@
 | 阶段 | 交付与验证 |
 |---|---|
 | 1 · AI Layer（已完成） | [代码结构与 API](src/agent_core/ai/README.md) · [模块设计](docs/modules/01-llm.md) · [验收记录](docs/acceptance/phase1-ai-layer.md)。支持 Chat、Embedding、Rerank、System One Decision 与离线 Faux，示例见 [模型配置](examples/models.yaml) |
-| 2 · 最小 Agent | 基于已验证的 `client.bind(chat_ref)` 实现 [Agent Core](docs/modules/02-agent-core.md)、基础工具与示例 CLI |
+| 2 · 最小 Agent | 已实现 [Agent Core](docs/modules/02-agent-core.md) 的首个最小循环与工具桩验收（[模块说明](src/agent_core/agent/README.md)）；基础工具与示例 CLI 待补 |
 | 3 · 可复用内核 | 完善 [Prompt 与上下文](docs/modules/03-context.md)、[检索和编程工具](docs/modules/04-tools.md)、Skills 与 MCP。用第二个应用验证内核可独立使用 |
 | 4 · 运行时与基线 | 增加 [Session、SQLite](docs/modules/05-runtime.md) 和执行轨迹，在固定语料上测量任务质量、吞吐与长任务延迟 |
 | 5 · 单卡调度 | 对比直通、固定并发、水位限流、token 预算和 [Agent 感知准入](docs/modules/06-admission.md)，单独报告短会话的缓存命中率 |
