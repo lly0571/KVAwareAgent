@@ -48,7 +48,7 @@ requires = ["hatchling>=1.25,<2"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/agent_core"]
+packages = ["src/agent_core", "src/kvagent"]
 
 [tool.ruff]
 target-version = "py312"
