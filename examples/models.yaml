@@ -40,9 +40,8 @@ providers:
     type: openai-compatible
     base_url: http://localhost:18000/v1
     models:
-      # 服务端不支持 dimensions 参数（非 Matryoshka），这里只用于校验输出。
       encoder:
-        model: Qwen3-Embedding-4B-c6172-merged
+        model: Qwen3-Embedding-4B
         api: openai-embeddings
         dimensions: 2560
         batch_size: 16

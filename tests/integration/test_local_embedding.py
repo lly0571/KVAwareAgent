@@ -1,6 +1,6 @@
 """Real-service acceptance for the OpenAI-compatible embeddings adapter.
 
-Target: ``Qwen3-Embedding-4B-c6172-merged`` on vLLM at
+Target: the configured ``local-embedding/encoder`` on vLLM at
 ``http://localhost:18000/v1``. The example model produces normalized
 2560-dimensional vectors.
 """
@@ -31,7 +31,7 @@ async def test_single_query_is_2560_dim_unit_vector(client, require):
         "the embedding model should return normalized vectors"
     )
     assert result.usage.input_tokens and result.usage.input_tokens > 0
-    assert result.model == "Qwen3-Embedding-4B-c6172-merged"
+    assert result.model == client.resolve(EMBED).config.model
 
 
 @pytest.mark.asyncio
