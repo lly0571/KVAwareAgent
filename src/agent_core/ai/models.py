@@ -151,6 +151,21 @@ class ChatModelConfig(ModelConfigBase):
     sampling_by_reasoning: dict[str, SamplingConfig] = Field(default_factory=dict)
 
     @model_validator(mode="after")
+    def _reasoning_levels_known(self) -> ChatModelConfig:
+        if self.profile is not None and self.reasoning is not None:
+            # Profiles import SamplingConfig from this module during registration.
+            from agent_core.ai.compat import get_compat
+
+            profile = get_compat(self.profile)
+            unknown = set(self.reasoning.supported) - profile.levels()
+            if unknown:
+                raise ValueError(
+                    f"reasoning.supported contains levels {sorted(unknown)!r} "
+                    f"not mapped by profile '{self.profile}'"
+                )
+        return self
+
+    @model_validator(mode="after")
     def _sampling_levels_known(self) -> ChatModelConfig:
         if not self.sampling_by_reasoning:
             return self

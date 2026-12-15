@@ -32,7 +32,13 @@ from agent_core.ai.events import (
     ToolCallEnd,
     ToolCallStart,
 )
-from agent_core.ai.models import ChatModelConfig, ModelEntry, ReasoningConfig
+from agent_core.ai.models import (
+    ChatModelConfig,
+    ModelCatalog,
+    ModelEntry,
+    ModelRef,
+    ReasoningConfig,
+)
 from agent_core.ai.providers.openai_compatible import OpenAICompatibleProvider
 from agent_core.ai.types import (
     AssistantMessage,
@@ -373,6 +379,83 @@ def qwen_entry(default: str = "on"):
         profile="qwen-thinking-toggle",
         reasoning=ReasoningConfig(supported=["on", "off"], default=default),
     )
+
+
+@pytest.mark.parametrize(
+    "level", ["none", "minimal", "low", "medium", "high", "xhigh", "max", "off"]
+)
+def test_openai_effort_levels(level):
+    config = ChatModelConfig(
+        model="m",
+        api="openai-completions",
+        profile="openai-reasoning-effort",
+        reasoning=ReasoningConfig(supported=[level], default=level),
+    )
+    body = build_request_body(
+        config, Context(messages=[UserMessage("go")]), RequestOptions()
+    )
+    assert body["reasoning_effort"] == ("none" if level == "off" else level)
+    assert "chat_template_kwargs" not in body
+    assert "temperature" not in body
+
+
+async def test_openai_effort_yaml_and_per_call_override(tmp_path):
+    path = tmp_path / "models.yaml"
+    path.write_text(
+        """providers:
+  local:
+    type: openai-compatible
+    base_url: http://test/v1
+    models:
+      thinker:
+        model: m
+        api: openai-completions
+        profile: openai-reasoning-effort
+        reasoning:
+          supported: ["low", "medium", "high"]
+          default: "medium"
+""",
+        encoding="utf-8",
+    )
+    entry = ModelCatalog.from_yaml(path).resolve(ModelRef("local", "thinker"))
+    context = Context(messages=[UserMessage("go")])
+    recorder = RequestRecorder()
+    provider = make_provider(recorder.handler_for([ok_handler(OK_BODY)]))
+    try:
+        for level in (None, "high", None):
+            events = await collect(
+                ADAPTER, provider, entry, context, RequestOptions(reasoning=level)
+            )
+            assert isinstance(events[-1], StreamDone)
+        with pytest.raises(ConfigError, match="Unsupported reasoning level"):
+            await collect(
+                ADAPTER, provider, entry, context, RequestOptions(reasoning="max")
+            )
+        with pytest.raises(ConfigError, match="reasoning_effort"):
+            await collect(
+                ADAPTER,
+                provider,
+                entry,
+                context,
+                RequestOptions(extra_body={"reasoning_effort": "low"}),
+            )
+    finally:
+        await provider.close()
+    assert [b["reasoning_effort"] for b in recorder.bodies] == [
+        "medium",
+        "high",
+        "medium",
+    ]
+
+
+def test_openai_effort_unconfigured_leaves_server_default():
+    config = ChatModelConfig(
+        model="m", api="openai-completions", profile="openai-reasoning-effort"
+    )
+    body = build_request_body(
+        config, Context(messages=[UserMessage("go")]), RequestOptions()
+    )
+    assert "reasoning_effort" not in body
 
 
 async def test_reasoning_default_on_uses_qwen_sampling() -> None:

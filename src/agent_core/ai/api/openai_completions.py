@@ -98,6 +98,7 @@ _TYPED_PARAMS = frozenset(
         "messages",
         "stream",
         "stream_options",
+        "reasoning_effort",
         "max_tokens",
         "temperature",
         "top_p",

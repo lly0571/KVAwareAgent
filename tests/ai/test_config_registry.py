@@ -141,6 +141,19 @@ def test_reasoning_default_not_supported_raises():
         )
 
 
+def test_catalog_rejects_unmapped_effort_even_if_not_default():
+    with pytest.raises(ConfigError, match="reasoning.supported.*turbo"):
+        ModelCatalog.from_dict(
+            with_model(
+                {
+                    "api": "faux-chat",
+                    "profile": "openai-reasoning-effort",
+                    "reasoning": {"supported": ["high", "turbo"], "default": "high"},
+                }
+            )
+        )
+
+
 def test_sampling_by_reasoning_without_reasoning_raises():
     with pytest.raises(ConfigError):
         ModelCatalog.from_dict(
