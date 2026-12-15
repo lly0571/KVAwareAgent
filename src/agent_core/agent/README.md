@@ -2,14 +2,14 @@
 
 [模块设计](../../../docs/modules/02-agent-core.md) · [AI Layer](../ai/README.md) · [循环验收](../../../tests/agent/test_loop.py)
 
-`agent_loop` 用一个有轮次上限的顺序循环驱动多轮对话：消费 Chat 流、转发正文增量，在完整响应到达后校验并执行工具。声明 `concurrency_safe` 的连续调用组成安全组，组内按 `max_tool_concurrency` 限制并发；独占调用单独成组，等待前组结束并阻止后组提前启动。然后按原调用顺序把助手请求和工具结果写入下一轮输入。它只依赖 AI Layer 的 Chat 接口，不导入应用、路由、数据库或界面模块。
+`agent_loop` 用一个有轮次上限的顺序循环驱动多轮对话：消费 Chat 流、转发正文与推理增量，在完整响应到达后校验并执行工具。声明 `concurrency_safe` 的连续调用组成安全组，组内按 `max_tool_concurrency` 限制并发；独占调用单独成组，等待前组结束并阻止后组提前启动。然后按原调用顺序把助手请求和工具结果写入下一轮输入。它只依赖 AI Layer 的 Chat 接口，不导入应用、路由、数据库或界面模块。
 
 ## 代码结构
 
 | 文件 | 负责的逻辑 |
 |---|---|
 | [`types.py`](types.py) | `AgentPhase`、`ContinueReason`、`RunStopReason`、`AgentTool`、`AgentLoopResult` 与 `StreamFn` |
-| [`events.py`](events.py) | 只用于观察的通知：阶段变化、正文增量、工具开始/结束和运行结束 |
+| [`events.py`](events.py) | 只用于观察的通知：阶段变化、正文与推理增量、工具开始/结束和运行结束 |
 | [`loop.py`](loop.py) | 公开入口 `agent_loop`，内部提取流消费 `_consume_stream`、安全分组 `_group_tool_calls` 与工具批次执行 `_execute_tool_calls` |
 | [`__init__.py`](__init__.py) | 公共类型与入口导出 |
 
@@ -83,7 +83,7 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
-`on_event` 可选，按顺序接收通知。循环直接调用同步回调或等待异步回调，不建立队列。`ToolStart` 和 `ToolEnd` 各自携带独立快照，包括截断回填时的事件。日志脱敏或界面格式化不会改变实际执行参数和历史。回调抛出的普通异常会被隔离，任务取消仍会传播。
+`on_event` 可选，按顺序接收通知。循环直接调用同步回调或等待异步回调，不建立队列。`TextDelta`、`ThinkingStart`、`ThinkingDelta` 和 `ThinkingEnd` 都携带从 1 计的轮次，按流中到达顺序转发；推理首段在流结束前即可收到，终止消息中的 `thinking` 不会再次播放。推理事件只是观察接口，不改变模型的 reasoning 配置、请求或历史回填。`ToolStart` 和 `ToolEnd` 各自携带独立快照，包括截断回填时的事件。日志脱敏或界面格式化不会改变实际执行参数和历史。回调抛出的普通异常会被隔离，任务取消仍会传播。断流或取消时保留已经转发的片段和错误携带的部分消息，但不补造 `ThinkingEnd`；每次运行仍只发一次 `RunEnd`。
 
 每轮传给 `stream_fn` 的消息和工具 Schema 与运行时历史和校验器隔离。工具执行函数也收到独立的参数副本，可以原地处理嵌套数组和对象。
 

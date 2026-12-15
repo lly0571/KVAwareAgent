@@ -14,17 +14,19 @@ import httpx
 import pytest
 
 import examples.minimal_agent as cli_module
-from agent_core.agent import AgentTool
+from agent_core.agent import AgentTool, ToolEnd, ToolStart
 from agent_core.ai import (
     AIClient,
     ModelCatalog,
     ModelRef,
+    ToolCall,
     ToolDefinition,
     ToolResultMessage,
 )
 from agent_core.ai.errors import StreamInterruptedError
 from agent_core.ai.providers.faux import FauxChatScript, FauxProvider
 from examples.minimal_agent import (
+    build_parser,
     build_preset_tools,
     build_system_prompt,
     main,
@@ -744,17 +746,23 @@ async def test_coding_tools_render_safe_parameters_and_success_summaries(tmp_pat
     ]
     oks = [line for line in tool_lines if line.startswith("[tool ok]")]
     assert len(oks) == 5
-    assert "[tool ok] write #1 wrote file" in oks
+    assert re.fullmatch(r"\[tool ok\] write #1 wrote file · \d+ ms", oks[0])
     assert re.fullmatch(
-        r"\[tool ok\] read #2 returned [\d,]+ bytes",
+        r"\[tool ok\] read #2 returned [\d,]+ bytes · \d+ ms",
         next(line for line in oks if "#2" in line),
     )
-    assert "[tool ok] edit #3 replaced 1 block" in oks
     assert re.fullmatch(
-        r"\[tool ok\] grep #4 returned [\d,]+ bytes",
+        r"\[tool ok\] edit #3 replaced 1 block · \d+ ms",
+        next(line for line in oks if "#3" in line),
+    )
+    assert re.fullmatch(
+        r"\[tool ok\] grep #4 returned [\d,]+ bytes · \d+ ms",
         next(line for line in oks if "#4" in line),
     )
-    assert "[tool ok] bash #5 succeeded, returned 3 bytes" in oks
+    assert re.fullmatch(
+        r"\[tool ok\] bash #5 succeeded, returned 3 bytes · \d+ ms",
+        next(line for line in oks if "#5" in line),
+    )
     assert old_secret not in text
     assert new_secret not in text
     assert "token Token-" not in text
@@ -974,12 +982,15 @@ async def test_parallel_same_name_calls_show_start_and_completion_numbers(
     tool_lines = [
         line for line in stderr.getvalue().splitlines() if line.startswith("[tool")
     ]
-    assert tool_lines == [
+    assert tool_lines[:2] == [
         "[tool] read #1 path=slow.txt",
         "[tool] read #2 path=fast.txt",
-        "[tool ok] read #2 returned 4 bytes",
-        "[tool ok] read #1 returned 11 bytes",
     ]
+    assert re.fullmatch(r"\[tool ok\] read #2 returned 4 bytes · \d+ ms", tool_lines[2])
+    assert re.fullmatch(
+        r"\[tool ok\] read #1 returned 11 bytes · \d+ ms", tool_lines[3]
+    )
+    assert len(tool_lines) == 4
 
 
 async def test_diagnostic_values_hide_url_details_credentials_and_controls(tmp_path):
@@ -1128,3 +1139,510 @@ async def test_each_run_starts_its_own_sequence_and_state(tmp_path):
     assert text.count("[tool] read #1 path=notes.txt") == 2
     assert "[tool ok] read #1 returned" in text
     assert "#2" not in text
+
+
+def test_renderer_measures_elapsed_time_from_tool_start_with_controlled_clock():
+    now = [100.0]
+    out = io.StringIO()
+    err = io.StringIO()
+    renderer = cli_module._OutputRenderer(
+        stdout=out, stderr=err, known_tools={"read"}, clock=lambda: now[0]
+    )
+    call = ToolCall(
+        id="c1",
+        name="read",
+        raw_arguments='{"path": "a.txt"}',
+        arguments={"path": "a.txt"},
+    )
+    renderer.handle(ToolStart(turn=1, call=call))
+    now[0] += 0.125
+    renderer.handle(
+        ToolEnd(
+            turn=1,
+            call=call,
+            result=ToolResultMessage(
+                tool_call_id="c1", tool_name="read", content="hello"
+            ),
+        )
+    )
+    bad = ToolCall(
+        id="c2",
+        name="read",
+        raw_arguments='{"path": "b.txt"}',
+        arguments={"path": "b.txt"},
+    )
+    renderer.handle(ToolStart(turn=1, call=bad))
+    now[0] += 0.5
+    renderer.handle(
+        ToolEnd(
+            turn=1,
+            call=bad,
+            result=ToolResultMessage(
+                tool_call_id="c2",
+                tool_name="read",
+                content="first line\nsecond line",
+                is_error=True,
+            ),
+        )
+    )
+    renderer.finish()
+
+    assert out.getvalue() == ""
+    assert err.getvalue().splitlines() == [
+        "[tool] read #1 path=a.txt",
+        "[tool ok] read #1 returned 5 bytes · 125 ms",
+        "[tool] read #2 path=b.txt",
+        "[tool error] read #2: first line · 500 ms",
+    ]
+
+
+async def test_run_question_uses_injected_clock(monkeypatch, tmp_path):
+    now = [10.0]
+
+    async def execute(arguments: dict[str, Any]) -> str:
+        now[0] += 0.25
+        return "ok"
+
+    tool = AgentTool(
+        definition=ToolDefinition(
+            name="read",
+            description="Controlled read.",
+            parameters={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        ),
+        execute=execute,
+    )
+    monkeypatch.setattr(
+        cli_module, "build_preset_tools", lambda *args, **kwargs: ([tool], [])
+    )
+    client, _ = make_client(
+        {
+            "chat": [
+                FauxChatScript(
+                    tool_calls=[{"id": "c1", "name": "read", "arguments": {}}]
+                ),
+                FauxChatScript(text="done"),
+            ]
+        }
+    )
+    stderr = io.StringIO()
+
+    code = await run_question(
+        "Question",
+        client=client,
+        ref=CHAT,
+        workspace=tmp_path,
+        stdout=io.StringIO(),
+        stderr=stderr,
+        find_rg=lambda: None,
+        clock=lambda: now[0],
+    )
+
+    assert code == 0
+    assert "[tool ok] read #1 returned 2 bytes · 250 ms" in stderr.getvalue()
+
+
+def test_build_parser_render_flag_defaults_and_help():
+    parser = build_parser()
+    defaults = parser.parse_args(["Question"])
+    assert defaults.show_thinking is False
+    assert defaults.verbose is False
+    enabled = parser.parse_args(["--show-thinking", "--verbose", "Question"])
+    assert enabled.show_thinking is True
+    assert enabled.verbose is True
+
+    help_text = " ".join(parser.format_help().split())
+    assert "--show-thinking" in help_text
+    assert "--verbose" in help_text
+    assert "sensitive content" in help_text
+
+
+@pytest.mark.parametrize(
+    ("flags", "show_thinking", "verbose"),
+    [
+        ([], False, False),
+        (["--show-thinking"], True, False),
+        (["--verbose"], False, True),
+        (["--show-thinking", "--verbose"], True, True),
+    ],
+)
+def test_main_forwards_render_flags_with_injected_client(
+    monkeypatch, tmp_path, flags, show_thinking, verbose
+):
+    captured: dict[str, Any] = {}
+
+    async def fake_run_question(question: str, **kwargs: Any) -> int:
+        captured["question"] = question
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli_module, "run_question", fake_run_question)
+    client, _ = make_client({"chat": FauxChatScript(text="unused")})
+
+    code = main(
+        [
+            *flags,
+            "--workspace",
+            str(tmp_path),
+            "--provider",
+            "faux",
+            "--model",
+            "chat",
+            "Question",
+        ],
+        client=client,
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+
+    assert code == 0
+    assert captured["show_thinking"] is show_thinking
+    assert captured["verbose"] is verbose
+    assert captured["question"] == "Question"
+
+
+@pytest.mark.parametrize(
+    ("flags", "show_thinking", "verbose"),
+    [
+        ([], False, False),
+        (["--show-thinking", "--verbose"], True, True),
+    ],
+)
+def test_main_forwards_render_flags_from_catalog_client(
+    monkeypatch, tmp_path, flags, show_thinking, verbose
+):
+    captured: dict[str, Any] = {}
+
+    async def fake_run_question(question: str, **kwargs: Any) -> int:
+        captured["question"] = question
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(cli_module, "run_question", fake_run_question)
+    client, _ = make_client({"chat": FauxChatScript(text="unused")})
+    monkeypatch.setattr(
+        cli_module.AIClient,
+        "from_yaml",
+        classmethod(lambda cls, path, *, env=None: client),
+    )
+
+    code = main(
+        [
+            *flags,
+            "--workspace",
+            str(tmp_path),
+            "--provider",
+            "faux",
+            "--model",
+            "chat",
+            "Question",
+        ],
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+
+    assert code == 0
+    assert captured["show_thinking"] is show_thinking
+    assert captured["verbose"] is verbose
+
+
+@pytest.mark.parametrize(
+    ("flags", "show_thinking", "verbose"),
+    [
+        ([], False, False),
+        (["--show-thinking"], True, False),
+        (["--verbose"], False, True),
+        (["--show-thinking", "--verbose"], True, True),
+    ],
+)
+async def test_render_flags_split_streams_without_duplicates(
+    tmp_path, flags, show_thinking, verbose
+):
+    room = write_notes(tmp_path)
+    client, _ = make_client(
+        {
+            "chat": [
+                FauxChatScript(
+                    thinking="Think about the file.",
+                    chunk_size=100,
+                    tool_calls=[
+                        {
+                            "id": "call-1",
+                            "name": "read",
+                            "arguments": {"path": "notes.txt"},
+                        }
+                    ],
+                ),
+                FauxChatScript(
+                    thinking="Now answer.",
+                    text=f"The room is {room}.",
+                    chunk_size=100,
+                ),
+            ]
+        }
+    )
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+
+    code = await run_question(
+        "Which room?",
+        client=client,
+        ref=CHAT,
+        workspace=tmp_path,
+        stdout=stdout,
+        stderr=stderr,
+        find_rg=lambda: None,
+        show_thinking=show_thinking,
+        verbose=verbose,
+    )
+
+    out = stdout.getvalue()
+    err = stderr.getvalue()
+    assert code == 0
+    assert out == f"The room is {room}.\n"
+    assert "Think about the file." not in out
+    assert "Meeting room:" not in out
+    assert err.count("Think about the file.") == (1 if show_thinking else 0)
+    assert err.count("Now answer.") == (1 if show_thinking else 0)
+    assert err.count("[thinking]") == (2 if show_thinking else 0)
+    if show_thinking:
+        assert "[thinking] Think about the file.\n" in err
+        assert "[thinking] Now answer.\n" in err
+    assert "Meeting room:" in err if verbose else "Meeting room:" not in err
+    assert err.count("Owner: Lin") == (1 if verbose else 0)
+    assert err.count("[tool] read #1 path=notes.txt") == 1
+    assert err.count("[tool ok] read #1 returned") == 1
+    if not verbose:
+        assert room not in err
+
+
+async def test_render_flags_do_not_change_model_requests_or_tool_execution(tmp_path):
+    write_notes(tmp_path)
+
+    async def run_once(show_thinking: bool, verbose: bool):
+        client, provider = make_client(
+            {
+                "chat": [
+                    FauxChatScript(
+                        thinking="Use the read tool.",
+                        tool_calls=[
+                            {
+                                "id": "call-1",
+                                "name": "read",
+                                "arguments": {"path": "notes.txt"},
+                            }
+                        ],
+                    ),
+                    FauxChatScript(thinking="Ready.", text="The room is known."),
+                ]
+            }
+        )
+        code = await run_question(
+            "Which room?",
+            client=client,
+            ref=CHAT,
+            workspace=tmp_path,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+            find_rg=lambda: None,
+            show_thinking=show_thinking,
+            verbose=verbose,
+        )
+        return code, provider
+
+    plain_code, plain_provider = await run_once(False, False)
+    detailed_code, detailed_provider = await run_once(True, True)
+
+    assert plain_code == detailed_code == 0
+    assert len(plain_provider.calls) == len(detailed_provider.calls) == 2
+
+    def normalized(context: Any) -> Any:
+        return (
+            context.system,
+            context.tools,
+            [
+                (
+                    type(message).__name__,
+                    getattr(message, "content", None),
+                    getattr(message, "tool_call_id", None),
+                    getattr(message, "is_error", None),
+                    getattr(message, "tool_calls", None),
+                    getattr(message, "thinking", None),
+                    getattr(message, "name", None),
+                )
+                for message in context.messages
+            ],
+        )
+
+    for plain, detailed in zip(
+        plain_provider.calls, detailed_provider.calls, strict=True
+    ):
+        assert normalized(plain["context"]) == normalized(detailed["context"])
+
+    prompts = _snapshot("cli_prompts.json")
+    definitions = _snapshot("tool_definitions.json")
+    first = plain_provider.calls[0]["context"]
+    assert first.system == prompts["readonly_without_grep"].replace(
+        "__WORKSPACE__", str(tmp_path)
+    )
+    tool = first.tools[0]
+    assert {
+        "name": tool.name,
+        "description": tool.description,
+        "parameters": tool.parameters,
+    } == definitions["read"]
+    second_messages = plain_provider.calls[1]["context"].messages
+    results = [
+        message for message in second_messages if isinstance(message, ToolResultMessage)
+    ]
+    assert len(results) == 1
+    assert results[0].tool_call_id == "call-1"
+    assert results[0].is_error is False
+
+
+async def test_cancel_closes_thinking_and_prints_no_false_tool_success(
+    monkeypatch, tmp_path
+):
+    entered = asyncio.Event()
+
+    async def execute(arguments: dict[str, Any]) -> str:
+        entered.set()
+        await asyncio.Event().wait()
+        return "never"
+
+    tool = AgentTool(
+        definition=ToolDefinition(
+            name="read",
+            description="Hanging controlled read.",
+            parameters={
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        ),
+        execute=execute,
+        concurrency_safe=True,
+    )
+    monkeypatch.setattr(
+        cli_module, "build_preset_tools", lambda *args, **kwargs: ([tool], [])
+    )
+    client, _ = make_client(
+        {
+            "chat": FauxChatScript(
+                thinking="Let me think",
+                chunk_size=100,
+                tool_calls=[
+                    {
+                        "id": "call-1",
+                        "name": "read",
+                        "arguments": {"path": "slow.txt"},
+                    }
+                ],
+            )
+        }
+    )
+    stderr = io.StringIO()
+    task = asyncio.create_task(
+        run_question(
+            "Question",
+            client=client,
+            ref=CHAT,
+            workspace=tmp_path,
+            stdout=io.StringIO(),
+            stderr=stderr,
+            find_rg=lambda: None,
+            show_thinking=True,
+        )
+    )
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    text = stderr.getvalue()
+    assert "[thinking] Let me think\n" in text
+    assert "[tool] read #1 path=slow.txt\n" in text
+    assert "[tool ok]" not in text
+    assert "[tool error]" not in text
+
+
+async def test_render_flags_hide_terminal_controls_in_thinking_and_tool_text(tmp_path):
+    (tmp_path / "control.txt").write_text(
+        "visible-\x1b[31mred\x1b[0m\nnext\u202e\n", encoding="utf-8"
+    )
+    client, _ = make_client(
+        {
+            "chat": [
+                FauxChatScript(
+                    thinking="plan\x1b[2J\x07",
+                    chunk_size=100,
+                    tool_calls=[
+                        {
+                            "id": "call-1",
+                            "name": "read",
+                            "arguments": {"path": "control.txt"},
+                        }
+                    ],
+                ),
+                FauxChatScript(
+                    thinking="done-thinking\x1b[0m",
+                    text="answer",
+                    chunk_size=100,
+                ),
+            ]
+        }
+    )
+    stderr = io.StringIO()
+
+    code = await run_question(
+        "Question",
+        client=client,
+        ref=CHAT,
+        workspace=tmp_path,
+        stdout=io.StringIO(),
+        stderr=stderr,
+        find_rg=lambda: None,
+        show_thinking=True,
+        verbose=True,
+    )
+
+    assert code == 0
+    text = stderr.getvalue()
+    assert "\x1b" not in text
+    assert "\u202e" not in text
+    assert "\x07" not in text
+    assert "visible-" in text
+    assert "plan" in text
+
+
+def test_renderer_hides_controls_and_credentials_in_tool_names():
+    out = io.StringIO()
+    err = io.StringIO()
+    renderer = cli_module._OutputRenderer(stdout=out, stderr=err, known_tools=set())
+    call = ToolCall(
+        id="c1",
+        name="evil\x1b[31m token=abc123",
+        raw_arguments="{}",
+        arguments={},
+    )
+    renderer.handle(ToolStart(turn=1, call=call))
+    renderer.handle(
+        ToolEnd(
+            turn=1,
+            call=call,
+            result=ToolResultMessage(
+                tool_call_id="c1", tool_name=call.name, content="ok"
+            ),
+        )
+    )
+    renderer.finish()
+
+    text = err.getvalue()
+    assert "\x1b" not in text
+    assert "abc123" not in text
+    assert "[redacted]" in text
+    assert text.count("#1") == 2

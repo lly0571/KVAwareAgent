@@ -44,3 +44,11 @@
 全仓离线复测 **371 passed，19 deselected**，包括工具 139 项、Agent 与 CLI 62 项、AI Layer 169 项及引用校验 1 项。沙箱禁止写入事件循环的唤醒套接字，复测进程临时将 epoll 等待上限设为 10 ms。未修改生产事件循环。未重跑本地 Chat 或真实 Tavily，新的引用断言尚待在线验证。
 
 后续新增 13 项用例。模拟 Tavily 和代理回显凭证，检查下一轮模型输入和 CLI 标准错误输出。模拟 Bash 完整输出文件打开、首次写入、后续写入、短写、刷新和关闭失败，检查残缺文件清理、输出尾部及退出码。沿用上述临时轮询设置，全仓离线复测 **384 passed，19 deselected**，未调用真实服务。
+
+## 5. 2.7 推理流与工具展示
+
+- **Agent Core**：`events.py` 新增冻结的 `ThinkingStart / ThinkingDelta / ThinkingEnd` 并加入包级导出，`_consume_stream` 按流中顺序透传，不在 `StreamDone` 重播 `message.thinking`。`tests/agent/test_thinking_events.py` 6 项覆盖首段先于流结束到达、终止消息不重播、无推理事件、推理转正文与工具的多轮、断流保留部分消息、取消关闭流，以及每次运行只发一次 `RunEnd`。
+- **CLI P0**：`_OutputRenderer` 每次运行独立创建，按 `(turn, call.id)` 关联起止并显示递增序号。`tests/agent/test_cli.py` 共 39 项（原 15 项 + 新增 24 项），覆盖七个工具的参数与成功摘要、并行同名乱序完成、未知工具、解析失败、参数类型错误、截断回填、URL 用户信息/查询串/片段、常见凭证与控制字符隐藏、160 字符摘要上限和错误首行上限。
+- **CLI P1**：用可控时钟验证耗时从 `ToolStart` 记录、`ToolEnd` 计算，取消后不打印虚假成功；`--show-thinking` 与 `--verbose` 从 `build_parser` 经 `_run_cli` 传入 `run_question`，覆盖注入客户端和 `AIClient.from_yaml` 两条路径。四种开关组合下 stdout 仅含最终正文、stderr 无重复，且模型请求与工具执行结果一致；另对照 `cli_prompts.json` 与 `tool_definitions.json` 确认 Prompt 与 Schema 快照未变。
+- **离线复测**：`UV_CACHE_DIR=/tmp/uv-cache uv run --no-sync pytest -q -m "not integration"` → **413 passed, 19 deselected**；`tests/agent tests/tools` → **243 passed**（Agent/CLI 92、工具 151）；`ruff format --check .`、`ruff check .`、`pyright` 均通过。
+- **真实模型**：使用 `examples/models.yaml` 的 `local-chat/writer`（reasoning 默认 on），两次运行退出码均为 0。`--show-thinking` 运行的 stderr 出现 `[thinking]` 推理片段，stdout 重定向文件只含最终正文；`--show-thinking --verbose` 运行的 stderr 出现 `[tool] read #1 path=README.md limit=5`、`[tool ok] read #1 returned 669 bytes · 1 ms` 及带 `  | ` 前缀的 5 行文件正文。该次后端未返回推理字段，因此没有打印 `[thinking]` 标题，验证了空输出降级。捕获文件保存在 `.local/acceptance/phase27-*.{out,err}`（本地忽略）。

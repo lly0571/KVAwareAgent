@@ -16,6 +16,7 @@ import json
 import re
 import shutil
 import sys
+import time
 import unicodedata
 from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
@@ -27,6 +28,9 @@ from agent_core.agent import (
     RunEnd,
     RunStopReason,
     TextDelta,
+    ThinkingDelta,
+    ThinkingEnd,
+    ThinkingStart,
     ToolEnd,
     ToolStart,
     agent_loop,
@@ -168,6 +172,23 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_int,
         default=15,
         help="Maximum logical model calls (default: 15)",
+    )
+    parser.add_argument(
+        "--show-thinking",
+        action="store_true",
+        help=(
+            "Show model reasoning text on stderr when the provider returns it "
+            "(default: off)"
+        ),
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help=(
+            "Show tool return text on stderr; detailed output may contain "
+            "sensitive content from local files, command output or web pages "
+            "(default: off)"
+        ),
     )
     return parser
 
@@ -507,13 +528,29 @@ def _one_line(text: str, *, limit: int = _ERROR_WIDTH) -> str:
     return _clip(cleaned, limit)
 
 
+def _terminal_safe(text: str) -> str:
+    """Replace terminal control characters while keeping line breaks."""
+    characters: list[str] = []
+    for char in text:
+        if char == "\n":
+            characters.append(char)
+        elif char == "\t":
+            characters.append("    ")
+        elif unicodedata.category(char).startswith("C") or char in "\u2028\u2029":
+            characters.append("\ufffd")
+        else:
+            characters.append(char)
+    return "".join(characters)
+
+
 class _OutputRenderer:
     """Render one CLI run's events to standard output and error.
 
     A fresh renderer is created for every run, so call numbers and pending
     records never leak between runs. Starts and ends are correlated by
     ``(turn, call.id)``; the displayed number is the short increasing index
-    assigned when the start notification arrives.
+    assigned when the start notification arrives. Elapsed time is measured
+    from the start notification, after any concurrency-queue wait.
     """
 
     def __init__(
@@ -522,77 +559,139 @@ class _OutputRenderer:
         stdout: TextIO,
         stderr: TextIO,
         known_tools: Collection[str],
+        show_thinking: bool = False,
+        verbose: bool = False,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._out = stdout
         self._err = stderr
         self._known_tools = frozenset(known_tools)
-        self._pending: dict[tuple[int, str], int] = {}
+        self._show_thinking = show_thinking
+        self._verbose = verbose
+        self._clock = clock
+        self._pending: dict[tuple[int, str], tuple[int, float]] = {}
         self._next_sequence = 0
         self._wrote_text = False
         self._text_ends_with_newline = True
+        self._thinking_open = False
+        self._thinking_header_shown = False
+        self._stderr_at_line_start = True
 
     def handle(self, event: AgentEvent) -> None:
         """Render one ordered agent event."""
         if isinstance(event, TextDelta):
+            self._close_thinking()
             self._out.write(event.text)
             self._out.flush()
             self._wrote_text = True
             self._text_ends_with_newline = event.text.endswith("\n")
+        elif isinstance(event, ThinkingStart):
+            if self._show_thinking:
+                self._close_thinking()
+                self._thinking_open = True
+        elif isinstance(event, ThinkingDelta):
+            if self._show_thinking:
+                self._write_thinking(event.text)
+        elif isinstance(event, ThinkingEnd):
+            if self._show_thinking:
+                self._close_thinking()
         elif isinstance(event, ToolStart):
+            self._close_thinking()
             self._next_sequence += 1
             sequence = self._next_sequence
-            self._pending[(event.turn, event.call.id)] = sequence
-            print(self._start_line(event.call, sequence), file=self._err, flush=True)
+            self._pending[(event.turn, event.call.id)] = (sequence, self._clock())
+            self._write_stderr(self._start_line(event.call, sequence))
         elif isinstance(event, ToolEnd):
-            self._render_tool_end(event, self._take_sequence(event))
+            self._close_thinking()
+            self._render_tool_end(event, *self._take_record(event))
         elif isinstance(event, RunEnd):
+            self._close_thinking()
             self._pending.clear()
 
-    def finish(self) -> None:
-        """Add the trailing answer newline and drop unfinished calls."""
-        if self._wrote_text and not self._text_ends_with_newline:
+    def finish(self, *, answer_finished: bool = True) -> None:
+        """Close open output and drop unfinished call records.
+
+        Args:
+            answer_finished: Whether to add the trailing answer newline when
+                visible text did not end with one. Cancellation keeps the
+                already written answer bytes untouched.
+        """
+        self._close_thinking()
+        self._pending.clear()
+        if answer_finished and self._wrote_text and not self._text_ends_with_newline:
             self._out.write("\n")
             self._out.flush()
-        self._pending.clear()
 
-    def _take_sequence(self, event: ToolEnd) -> int:
-        """Pop the number recorded at start, or allocate one defensively."""
+    def _write_stderr(self, line: str) -> None:
+        """Write one complete diagnostic line and flush it."""
+        print(line, file=self._err, flush=True)
+        self._stderr_at_line_start = True
+
+    def _write_thinking(self, text: str) -> None:
+        """Stream one reasoning fragment to stderr without buffering a block."""
+        if not self._thinking_open:
+            # Tolerate a delta without a start, as an external event source
+            # might deliver only raw fragments.
+            self._thinking_open = True
+        if not self._thinking_header_shown:
+            self._err.write("[thinking] ")
+            self._thinking_header_shown = True
+        safe = _terminal_safe(text)
+        self._err.write(safe)
+        self._err.flush()
+        self._stderr_at_line_start = safe.endswith("\n")
+
+    def _close_thinking(self) -> None:
+        """Finish an open reasoning block with a line break when needed."""
+        if not self._thinking_open:
+            return
+        if self._thinking_header_shown and not self._stderr_at_line_start:
+            self._err.write("\n")
+            self._err.flush()
+            self._stderr_at_line_start = True
+        self._thinking_open = False
+        self._thinking_header_shown = False
+
+    def _take_record(self, event: ToolEnd) -> tuple[int, float]:
+        """Pop the start record, or allocate one defensively when missing."""
         key = (event.turn, event.call.id)
-        sequence = self._pending.pop(key, None)
-        if sequence is None:
+        record = self._pending.pop(key, None)
+        if record is None:
             # A call should always start before it ends; keep output ordered
             # and visible even when an external event source skips the start.
             self._next_sequence += 1
-            sequence = self._next_sequence
-        return sequence
+            return self._next_sequence, self._clock()
+        return record
 
     def _start_line(self, call: ToolCall, sequence: int) -> str:
         """Build a call-start line showing only safe parsed parameters."""
+        name = _sanitize_inline(call.name) or "(unknown)"
         parameters = ""
         if call.parse_error is None and call.name in self._known_tools:
             parts = _tool_parameters(call.name, call.arguments)
             if parts:
                 parameters = " " + _format_parameters(parts)
-        return f"[tool] {call.name} #{sequence}{parameters}"
+        return f"[tool] {name} #{sequence}{parameters}"
 
-    def _render_tool_end(self, event: ToolEnd, sequence: int) -> None:
-        """Print one successful summary or one bounded error line."""
+    def _render_tool_end(
+        self, event: ToolEnd, sequence: int, started_at: float
+    ) -> None:
+        """Print one timing line and, in verbose mode, the returned text."""
+        elapsed_ms = round(max(0.0, (self._clock() - started_at) * 1000))
+        name = _sanitize_inline(event.call.name) or "(unknown)"
         if event.result.is_error:
             detail = _one_line(event.result.content)
-            print(
-                f"[tool error] {event.call.name} #{sequence}: {detail}",
-                file=self._err,
-                flush=True,
+            self._write_stderr(
+                f"[tool error] {name} #{sequence}: {detail} · {elapsed_ms} ms"
             )
             return
         detail = _result_detail(
             event.call.name, event.result.content, event.call.arguments
         )
-        print(
-            f"[tool ok] {event.call.name} #{sequence} {detail}",
-            file=self._err,
-            flush=True,
-        )
+        self._write_stderr(f"[tool ok] {name} #{sequence} {detail} · {elapsed_ms} ms")
+        if self._verbose:
+            for line in _terminal_safe(event.result.content).splitlines():
+                self._write_stderr(f"  | {line}")
 
 
 async def run_question(
@@ -608,6 +707,9 @@ async def run_question(
     search_provider: SearchProvider | None = None,
     fetch_provider: FetchProvider | None = None,
     max_turns: int = 15,
+    show_thinking: bool = False,
+    verbose: bool = False,
+    clock: Callable[[], float] | None = None,
 ) -> int:
     """Run one question through the agent loop and return a process exit code.
 
@@ -624,6 +726,12 @@ async def run_question(
         search_provider: Search backend for the research preset.
         fetch_provider: Fetch backend for the research preset.
         max_turns: Maximum logical model calls.
+        show_thinking: Show reasoning text on stderr when the provider streams
+            it. The model's reasoning configuration is not changed.
+        verbose: Show returned tool text on stderr. Detailed output may contain
+            sensitive content from local files, commands or web pages.
+        clock: Monotonic clock used to measure tool elapsed time; defaults to
+            :func:`time.monotonic`. Tests can inject a controlled clock.
 
     Returns:
         ``0`` when the run completed with a final answer, ``1`` for model or
@@ -651,15 +759,22 @@ async def run_question(
         stdout=out,
         stderr=err,
         known_tools=[tool.definition.name for tool in tools],
+        show_thinking=show_thinking,
+        verbose=verbose,
+        clock=time.monotonic if clock is None else clock,
     )
-    result = await agent_loop(
-        [UserMessage(question)],
-        stream_fn=client.bind(ref),
-        tools=tools,
-        system=system,
-        max_turns=max_turns,
-        on_event=renderer.handle,
-    )
+    try:
+        result = await agent_loop(
+            [UserMessage(question)],
+            stream_fn=client.bind(ref),
+            tools=tools,
+            system=system,
+            max_turns=max_turns,
+            on_event=renderer.handle,
+        )
+    except BaseException:
+        renderer.finish(answer_finished=False)
+        raise
     renderer.finish()
 
     if result.stop_reason is RunStopReason.COMPLETED:
@@ -675,7 +790,7 @@ async def run_question(
         if result.error is not None
         else f"run ended with {result.stop_reason.value}"
     )
-    print(f"Agent failed: {detail}", file=err)
+    print(f"Agent failed: {_terminal_safe(detail)}", file=err)
     return 1
 
 
@@ -709,6 +824,8 @@ async def _run_cli(
                 search_provider=search_provider,
                 fetch_provider=fetch_provider,
                 max_turns=args.max_turns,
+                show_thinking=args.show_thinking,
+                verbose=args.verbose,
             )
         async with AIClient.from_yaml(args.models) as opened:
             return await run_question(
@@ -722,6 +839,8 @@ async def _run_cli(
                 search_provider=search_provider,
                 fetch_provider=fetch_provider,
                 max_turns=args.max_turns,
+                show_thinking=args.show_thinking,
+                verbose=args.verbose,
             )
     finally:
         if tavily is not None:
