@@ -93,10 +93,17 @@ class AgentTool:
         definition: Name, description and JSON Schema shown to the model.
         execute: Async callable called with validated arguments. It returns
             model-facing text; raising an exception reports a tool error.
+        concurrency_safe: Whether calls of this tool may run concurrently
+            with other concurrency-safe calls in the same batch. Defaults
+            to ``False``, meaning the call runs exclusively: it waits for
+            preceding safe groups to finish and blocks later groups from
+            starting. Tool implementations must still protect resources
+            shared across sessions.
     """
 
     definition: ToolDefinition
     execute: Callable[[dict[str, Any]], Awaitable[str]]
+    concurrency_safe: bool = False
 
 
 @dataclass(frozen=True)

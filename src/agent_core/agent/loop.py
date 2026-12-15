@@ -1,10 +1,12 @@
-"""Bounded sequential tool loop for the Agent Core.
+"""Bounded tool loop for the Agent Core.
 
 One call to :func:`agent_loop` owns a copy of the supplied history. Each
 turn performs one logical model call, forwards visible text deltas as they
 arrive, and only executes tool calls after the complete stream finished.
-Tool results are committed together with the assistant request in original
-call order. The loop stops on a final answer, on an unrecoverable model or
+Consecutive ``concurrency_safe`` tool calls form a group whose members run
+under a concurrency limit; exclusive calls run alone between groups. Tool
+results are committed together with the assistant request in original call
+order. The loop stops on a final answer, on an unrecoverable model or
 protocol outcome, or when another turn is needed after ``max_turns`` turns.
 """
 
@@ -101,7 +103,11 @@ def _build_tool_snapshot(tools: Sequence[AgentTool]) -> _ToolRuntime:
             description=definition.description,
             parameters=schema,
         )
-        entries[definition.name] = AgentTool(definition=snapshot, execute=tool.execute)
+        entries[definition.name] = AgentTool(
+            definition=snapshot,
+            execute=tool.execute,
+            concurrency_safe=tool.concurrency_safe,
+        )
         validators[definition.name] = Draft202012Validator(schema)
         definitions.append(snapshot)
     return _ToolRuntime(
@@ -235,20 +241,92 @@ async def _run_tool_call(call: ToolCall, runtime: _ToolRuntime) -> ToolResultMes
     )
 
 
+def _is_concurrency_safe(call: ToolCall, runtime: _ToolRuntime) -> bool:
+    """Report whether a call declares a concurrency-safe tool.
+
+    Unknown tools are treated as exclusive because no declaration exists.
+    """
+    entry = runtime.tools.get(call.name)
+    return entry is not None and entry.concurrency_safe
+
+
+def _group_tool_calls(
+    calls: Sequence[ToolCall],
+    runtime: _ToolRuntime,
+) -> list[list[int]]:
+    """Split a batch into ordered groups of original call indices.
+
+    Consecutive concurrency-safe calls share one group; every exclusive
+    call forms a group of its own. Groups run one after another so an
+    exclusive call waits for preceding safe groups and blocks later ones.
+    """
+    groups: list[list[int]] = []
+    for index in range(len(calls)):
+        safe = _is_concurrency_safe(calls[index], runtime)
+        if safe and groups and _is_concurrency_safe(calls[groups[-1][-1]], runtime):
+            groups[-1].append(index)
+        else:
+            groups.append([index])
+    return groups
+
+
 async def _execute_tool_calls(
     calls: Sequence[ToolCall],
     runtime: _ToolRuntime,
     *,
     turn: int,
     on_event: EventCallback | None,
+    max_concurrency: int,
 ) -> list[ToolResultMessage]:
-    """Execute a complete tool batch serially in request order."""
+    """Execute a complete tool batch in request order with safe grouping.
+
+    Consecutive concurrency-safe calls run concurrently under a semaphore
+    of ``max_concurrency``; exclusive calls run alone. Each call receives
+    an independent copy of its arguments. Successful and failed results are
+    collected in input order. Events reflect actual start and end times,
+    so calls may finish out of order within a group.
+
+    Raises:
+        asyncio.CancelledError: If the run or an individual call is cancelled.
+            Started child tasks are cancelled and awaited before the
+            cancellation propagates.
+    """
     results: list[ToolResultMessage] = []
-    for call in calls:
+
+    async def run_one(index: int) -> ToolResultMessage:
+        call = calls[index]
         await _notify(on_event, ToolStart(turn=turn, call=call))
         result = await _run_tool_call(call, runtime)
         await _notify(on_event, ToolEnd(turn=turn, call=call, result=result))
-        results.append(result)
+        return result
+
+    async def run_parallel(group: list[int]) -> list[ToolResultMessage]:
+        semaphore = asyncio.Semaphore(max_concurrency)
+        cancelled = False
+
+        async def run_limited(index: int) -> ToolResultMessage:
+            nonlocal cancelled
+            async with semaphore:
+                if cancelled:
+                    raise asyncio.CancelledError
+                try:
+                    return await run_one(index)
+                except asyncio.CancelledError:
+                    # Stop queued calls before releasing the semaphore.
+                    cancelled = True
+                    raise
+
+        async with asyncio.TaskGroup() as tg:
+            tasks = [tg.create_task(run_limited(index)) for index in group]
+            # TaskGroup alone ignores an individually cancelled child. Gather
+            # propagates it immediately so the group cancels and joins peers.
+            return await asyncio.gather(*tasks)
+
+    for group in _group_tool_calls(calls, runtime):
+        if len(group) == 1:
+            results.append(await run_one(group[0]))
+        else:
+            results.extend(await run_parallel(group))
     return results
 
 
@@ -275,14 +353,17 @@ async def agent_loop(
     tools: Sequence[AgentTool] = (),
     system: str | None = None,
     max_turns: int = 15,
+    max_tool_concurrency: int = 4,
     on_event: EventCallback | None = None,
 ) -> AgentLoopResult:
     """Run a bounded multi-turn agent conversation.
 
     The input history is copied and never modified. Each turn appends either
     a committed final assistant message or an assistant tool request together
-    with its complete batch of tool results. Tool execution is serial and
-    results are returned in the original call order.
+    with its complete batch of tool results. Consecutive concurrency-safe
+    tool calls run concurrently under ``max_tool_concurrency``; exclusive
+    calls run alone and separate the safe groups. Results are always
+    returned in the original call order.
 
     Args:
         messages: Conversation history including the latest user input.
@@ -291,6 +372,8 @@ async def agent_loop(
         tools: Tools available to the model for this run.
         system: System prompt text placed before the history.
         max_turns: Maximum number of logical model calls. Must be positive.
+        max_tool_concurrency: Maximum number of concurrency-safe calls
+            running at once inside one safe group. Must be positive.
         on_event: Optional observer callback for ordered notifications.
 
     Returns:
@@ -299,14 +382,22 @@ async def agent_loop(
         with the original error, including its ``partial_message``.
 
     Raises:
-        ValueError: If ``max_turns`` is not a positive integer.
+        ValueError: If ``max_turns`` or ``max_tool_concurrency`` is not a
+            positive integer.
         ConfigError: If the input history is invalid or tool declarations are
             invalid or duplicated.
         asyncio.CancelledError: If the surrounding task is cancelled. The
-            active stream is closed and the cancellation propagates.
+            active stream is closed, started tool tasks are cancelled and
+            awaited, and the cancellation propagates.
     """
     if not isinstance(max_turns, int) or isinstance(max_turns, bool) or max_turns < 1:
         raise ValueError("max_turns must be a positive integer")
+    if (
+        not isinstance(max_tool_concurrency, int)
+        or isinstance(max_tool_concurrency, bool)
+        or max_tool_concurrency < 1
+    ):
+        raise ValueError("max_tool_concurrency must be a positive integer")
     history = list(messages)
     validate_history(history)
     runtime = _build_tool_snapshot(tools)
@@ -378,6 +469,7 @@ async def agent_loop(
                     runtime,
                     turn=turns,
                     on_event=on_event,
+                    max_concurrency=max_tool_concurrency,
                 )
                 history.append(message)
                 history.extend(results)
