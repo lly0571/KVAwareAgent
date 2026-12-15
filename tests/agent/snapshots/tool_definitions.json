@@ -1,0 +1,211 @@
+{
+  "bash": {
+    "description": "Execute a bash command in the bound workspace directory. Returns combined stdout and stderr. Output is truncated to the last 2000 lines or 50KiB (whichever is hit first). If truncated, the full output is saved to a temp file. Optionally provide a timeout in seconds.",
+    "name": "bash",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "Shell command to execute",
+          "type": "string"
+        },
+        "timeout": {
+          "description": "Timeout in seconds (optional, no default timeout)",
+          "exclusiveMinimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    }
+  },
+  "edit": {
+    "description": "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes. Paths are restricted to the bound workspace.",
+    "name": "edit",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "edits": {
+          "description": "One or more targeted replacements. Each edit is matched against the original file, not incrementally. Do not include overlapping or nested edits. If two changes touch the same block or nearby lines, merge them into one edit instead.",
+          "items": {
+            "additionalProperties": false,
+            "properties": {
+              "newText": {
+                "description": "Replacement text for this targeted edit.",
+                "type": "string"
+              },
+              "oldText": {
+                "description": "Exact text for one targeted replacement. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "oldText",
+              "newText"
+            ],
+            "type": "object"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "path": {
+          "description": "Path to the file to edit (relative or absolute)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "edits"
+      ],
+      "type": "object"
+    }
+  },
+  "grep": {
+    "description": "Search file contents for a pattern inside the workspace. Returns matching lines with relative file paths and line numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB (whichever is hit first). Long lines are truncated to 500 chars.",
+    "name": "grep",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "context": {
+          "description": "Number of lines to show before and after each match (default: 0)",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "glob": {
+          "description": "Filter files by glob pattern relative to path, e.g. 'src/**/*.ts'. Without '/', e.g. '*.ts', it matches file names at any depth",
+          "type": "string"
+        },
+        "ignoreCase": {
+          "description": "Case-insensitive search (default: false)",
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "Maximum number of matches to return (default: 100)",
+          "maximum": 500,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "literal": {
+          "description": "Treat pattern as literal string instead of regex (default: false)",
+          "type": "boolean"
+        },
+        "path": {
+          "description": "Directory or file to search (default: workspace root)",
+          "type": "string"
+        },
+        "pattern": {
+          "description": "Search pattern (regex or literal string)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "type": "object"
+    }
+  },
+  "read": {
+    "description": "Read the contents of a text file in the workspace. Output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
+    "name": "read",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "description": "Maximum number of lines to read",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "Line number to start reading from (1-indexed)",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "description": "Path to the file to read (relative or absolute)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    }
+  },
+  "web_fetch": {
+    "description": "Fetch one web page as paginated Markdown. Returns lines with the source URL and an offset hint to continue reading.",
+    "name": "web_fetch",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "description": "Maximum number of lines to return.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "offset": {
+          "description": "One-based line number to start reading from.",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "source": {
+          "description": "Page URL from web_search, or a corpus document ID.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "source"
+      ],
+      "type": "object"
+    }
+  },
+  "web_search": {
+    "description": "Search the web. Returns ranked results with title, URL and snippet; pass a result URL to web_fetch to read the page.",
+    "name": "web_search",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "default": 5,
+          "description": "Maximum number of results to return.",
+          "maximum": 20,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "query": {
+          "description": "Search query text.",
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    }
+  },
+  "write": {
+    "description": "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories. Paths are restricted to the bound workspace.",
+    "name": "write",
+    "parameters": {
+      "additionalProperties": false,
+      "properties": {
+        "content": {
+          "description": "Content to write to the file",
+          "type": "string"
+        },
+        "path": {
+          "description": "Path to the file to write (relative or absolute)",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "type": "object"
+    }
+  }
+}
