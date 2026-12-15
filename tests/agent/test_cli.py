@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,14 @@ import httpx
 import pytest
 
 import examples.minimal_agent as cli_module
-from agent_core.ai import AIClient, ModelCatalog, ModelRef, ToolResultMessage
+from agent_core.agent import AgentTool
+from agent_core.ai import (
+    AIClient,
+    ModelCatalog,
+    ModelRef,
+    ToolDefinition,
+    ToolResultMessage,
+)
 from agent_core.ai.errors import StreamInterruptedError
 from agent_core.ai.providers.faux import FauxChatScript, FauxProvider
 from examples.minimal_agent import (
@@ -71,7 +80,7 @@ def write_notes(workspace: Path) -> str:
     return room
 
 
-async def test_run_question_streams_answer_once_and_logs_tool_name_only(tmp_path):
+async def test_run_question_streams_answer_once_and_logs_safe_summary(tmp_path):
     room = write_notes(tmp_path)
     client, provider = make_client(
         {
@@ -105,9 +114,11 @@ async def test_run_question_streams_answer_once_and_logs_tool_name_only(tmp_path
     assert code == 0
     assert stdout.getvalue() == f"The meeting room is {room}.\n"
     assert stdout.getvalue().count(room) == 1
-    assert "[tool] read" in stderr.getvalue()
-    assert room not in stderr.getvalue()
-    assert "notes.txt" not in stderr.getvalue()
+    text = stderr.getvalue()
+    assert "[tool] read #1 path=notes.txt" in text
+    assert re.search(r"\[tool ok\] read #1 returned \d[\d,]* bytes", text)
+    assert room not in text
+    assert "Meeting room:" not in text
     assert "Meeting room:" not in stdout.getvalue()
     assert "Meeting room:" not in stderr.getvalue()
 
@@ -319,7 +330,9 @@ async def test_tool_error_is_shown_once_on_stderr_without_file_content(tmp_path)
     assert code == 0
     assert stdout.getvalue() == "done\n"
     text = stderr.getvalue()
-    assert text.count("[tool error] read:") == 1
+    assert text.count("[tool error] read #1:") == 1
+    assert "[tool] read #1 path=missing.txt" in text
+    assert "[tool ok] read #2 returned" in text
     assert "File not found: missing.txt" in text
     assert "Meeting room:" not in text
 
@@ -642,3 +655,476 @@ async def test_research_errors_are_safe_for_history_and_stderr(tmp_path):
     for text in [err.getvalue(), *(msg.content for msg in results)]:
         assert key not in text
         assert "private detail" not in text
+
+
+async def test_coding_tools_render_safe_parameters_and_success_summaries(tmp_path):
+    rg = shutil.which("rg")
+    if rg is None:
+        pytest.skip("ripgrep is required for the grep summary test")
+    old_secret = "Token-" + "8C1F6D2A"
+    new_secret = "Replacement-" + "5B9E4A71"
+    content = f"token {old_secret}\nsecond line\n"
+    replacement = f"replacement-{new_secret}"
+    client, provider = make_client(
+        {
+            "chat": [
+                FauxChatScript(
+                    tool_calls=[
+                        {
+                            "id": "w1",
+                            "name": "write",
+                            "arguments": {"path": "report.txt", "content": content},
+                        },
+                        {
+                            "id": "r1",
+                            "name": "read",
+                            "arguments": {"path": "report.txt", "limit": 5},
+                        },
+                        {
+                            "id": "e1",
+                            "name": "edit",
+                            "arguments": {
+                                "path": "report.txt",
+                                "edits": [
+                                    {
+                                        "oldText": f"token {old_secret}",
+                                        "newText": replacement,
+                                    }
+                                ],
+                            },
+                        },
+                        {
+                            "id": "g1",
+                            "name": "grep",
+                            "arguments": {
+                                "pattern": "second line",
+                                "path": "report.txt",
+                            },
+                        },
+                        {
+                            "id": "b1",
+                            "name": "bash",
+                            "arguments": {"command": "echo hi"},
+                        },
+                    ]
+                ),
+                FauxChatScript(text="done"),
+            ]
+        }
+    )
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+
+    code = await run_question(
+        "Question",
+        client=client,
+        ref=CHAT,
+        workspace=tmp_path,
+        preset="coding",
+        stdout=stdout,
+        stderr=stderr,
+        find_rg=lambda: rg,
+    )
+
+    assert code == 0
+    assert stdout.getvalue() == "done\n"
+    assert (tmp_path / "report.txt").read_text(encoding="utf-8") == (
+        f"{replacement}\nsecond line\n"
+    )
+    text = stderr.getvalue()
+    tool_lines = [line for line in text.splitlines() if line.startswith("[tool")]
+    assert len(tool_lines) == 10
+    starts = [line for line in tool_lines if line.startswith("[tool] ")]
+    assert starts == [
+        f"[tool] write #1 path=report.txt bytes={len(content.encode())}",
+        "[tool] read #2 path=report.txt limit=5",
+        "[tool] edit #3 path=report.txt edits=1",
+        '[tool] grep #4 pattern="second line" path=report.txt',
+        '[tool] bash #5 command=echo preview="echo hi"',
+    ]
+    oks = [line for line in tool_lines if line.startswith("[tool ok]")]
+    assert len(oks) == 5
+    assert "[tool ok] write #1 wrote file" in oks
+    assert re.fullmatch(
+        r"\[tool ok\] read #2 returned [\d,]+ bytes",
+        next(line for line in oks if "#2" in line),
+    )
+    assert "[tool ok] edit #3 replaced 1 block" in oks
+    assert re.fullmatch(
+        r"\[tool ok\] grep #4 returned [\d,]+ bytes",
+        next(line for line in oks if "#4" in line),
+    )
+    assert "[tool ok] bash #5 succeeded, returned 3 bytes" in oks
+    assert old_secret not in text
+    assert new_secret not in text
+    assert "token Token-" not in text
+    assert "second line\n" not in text
+    results = [
+        message
+        for message in provider.calls[1]["context"].messages
+        if isinstance(message, ToolResultMessage)
+    ]
+    assert len(results) == 5
+    assert not any(result.is_error for result in results)
+
+
+async def test_research_no_results_and_fetch_page_summaries(tmp_path):
+    from kvagent.tools.research.types import Document
+
+    providers = FixedProviders(
+        results=[],
+        document=Document(
+            url="https://a.example/doc",
+            title="Source A",
+            content="Line one\nLine two\nLine three\n",
+        ),
+    )
+    client, _ = make_client(
+        {
+            "chat": [
+                FauxChatScript(
+                    tool_calls=[
+                        {
+                            "id": "search-1",
+                            "name": "web_search",
+                            "arguments": {"query": "nothing-here", "limit": 2},
+                        }
+                    ]
+                ),
+                FauxChatScript(
+                    tool_calls=[
+                        {
+                            "id": "fetch-1",
+                            "name": "web_fetch",
+                            "arguments": {
+                                "source": "https://a.example/doc",
+                                "offset": 2,
+                                "limit": 1,
+                            },
+                        }
+                    ]
+                ),
+                FauxChatScript(text="done"),
+            ]
+        }
+    )
+    stderr = io.StringIO()
+
+    code = await run_question(
+        "Question",
+        client=client,
+        ref=CHAT,
+        workspace=tmp_path,
+        preset="research",
+        stdout=io.StringIO(),
+        stderr=stderr,
+        search_provider=providers,
+        fetch_provider=providers,
+    )
+
+    assert code == 0
+    text = stderr.getvalue()
+    assert "[tool] web_search #1 query=nothing-here limit=2" in text
+    assert "[tool ok] web_search #1 no results" in text
+    assert "[tool] web_fetch #2 source=https://a.example/doc offset=2 limit=1" in text
+    assert re.search(r"\[tool ok\] web_fetch #2 returned [\d,]+ bytes", text)
+
+
+async def test_unknown_parse_invalid_and_truncated_calls_render_safely(tmp_path):
+    write_notes(tmp_path)
+    hidden_value = "Hidden-" + "3E9A7C51"
+    raw_secret = "Raw-" + "6D2B8F43"
+    client, provider = make_client(
+        {
+            "chat": [
+                FauxChatScript(
+                    tool_calls=[
+                        {
+                            "id": "unknown-1",
+                            "name": "mystery",
+                            "arguments": {"path": hidden_value},
+                        },
+                        {
+                            "id": "parse-1",
+                            "name": "read",
+                            "arguments": f'{{"path": "{raw_secret}"',
+                        },
+                        {
+                            "id": "type-1",
+                            "name": "read",
+                            "arguments": {"path": 42, "limit": "20", "offset": 1},
+                        },
+                    ]
+                ),
+                FauxChatScript(
+                    stop_reason="length",
+                    tool_calls=[
+                        {
+                            "id": "cut-1",
+                            "name": "read",
+                            "arguments": {"path": "notes.txt", "limit": 10},
+                        }
+                    ],
+                ),
+                FauxChatScript(text="done"),
+            ]
+        }
+    )
+    stdout = io.StringIO()
+    stderr = io.StringIO()
+
+    code = await run_question(
+        "Question",
+        client=client,
+        ref=CHAT,
+        workspace=tmp_path,
+        stdout=stdout,
+        stderr=stderr,
+        find_rg=lambda: None,
+        max_turns=4,
+    )
+
+    assert code == 0
+    assert stdout.getvalue() == "done\n"
+    text = stderr.getvalue()
+    assert "[tool] mystery #1\n" in text
+    assert "[tool error] mystery #1: Unknown tool 'mystery'" in text
+    assert "[tool] read #2\n" in text
+    assert "[tool error] read #2: Invalid arguments for tool 'read'" in text
+    assert "[tool] read #3 offset=1\n" in text
+    assert "[tool error] read #3: Invalid arguments for tool 'read' at limit" in text
+    assert "[tool] read #4 path=notes.txt limit=10\n" in text
+    assert "[tool error] read #4: Tool call not executed" in text
+    assert "truncated by the output length limit" in text
+    assert hidden_value not in text
+    assert raw_secret not in text
+    assert "42" not in text
+    assert text.count("[tool error]") == 4
+    assert [tool.name for tool in provider.calls[0]["context"].tools] == ["read"]
+
+
+async def test_parallel_same_name_calls_show_start_and_completion_numbers(
+    monkeypatch, tmp_path
+):
+    slow_started = asyncio.Event()
+    fast_finished = asyncio.Event()
+
+    async def execute(arguments: dict[str, Any]) -> str:
+        if arguments["path"] == "slow.txt":
+            slow_started.set()
+            await fast_finished.wait()
+            return "slow-result"
+        await slow_started.wait()
+        fast_finished.set()
+        return "fast"
+
+    tool = AgentTool(
+        definition=ToolDefinition(
+            name="read",
+            description="Controlled parallel read.",
+            parameters={
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        ),
+        execute=execute,
+        concurrency_safe=True,
+    )
+    monkeypatch.setattr(
+        cli_module,
+        "build_preset_tools",
+        lambda *args, **kwargs: ([tool], []),
+    )
+    client, _ = make_client(
+        {
+            "chat": [
+                FauxChatScript(
+                    tool_calls=[
+                        {
+                            "id": "slow-1",
+                            "name": "read",
+                            "arguments": {"path": "slow.txt"},
+                        },
+                        {
+                            "id": "fast-1",
+                            "name": "read",
+                            "arguments": {"path": "fast.txt"},
+                        },
+                    ]
+                ),
+                FauxChatScript(text="done"),
+            ]
+        }
+    )
+    stderr = io.StringIO()
+
+    code = await run_question(
+        "Question",
+        client=client,
+        ref=CHAT,
+        workspace=tmp_path,
+        stdout=io.StringIO(),
+        stderr=stderr,
+        find_rg=lambda: None,
+    )
+
+    assert code == 0
+    tool_lines = [
+        line for line in stderr.getvalue().splitlines() if line.startswith("[tool")
+    ]
+    assert tool_lines == [
+        "[tool] read #1 path=slow.txt",
+        "[tool] read #2 path=fast.txt",
+        "[tool ok] read #2 returned 4 bytes",
+        "[tool ok] read #1 returned 11 bytes",
+    ]
+
+
+async def test_diagnostic_values_hide_url_details_credentials_and_controls(tmp_path):
+    from kvagent.tools.research.types import Document
+
+    secret = "Fake-" + "7A6B5C4D3E2F"
+    dirty_query = (
+        f"https://user:{secret}@example.com/search?q={secret}#frag "
+        f"token={secret} \x1b[31mred\u202e"
+    )
+    dirty_source = f"https://user:{secret}@example.com/doc?token={secret}#section"
+    huge_query = "Q" * 400
+    providers = FixedProviders(
+        results=[],
+        document=Document(url="https://a.example/doc", content="text", title=None),
+    )
+    client, _ = make_client(
+        {
+            "chat": [
+                FauxChatScript(
+                    tool_calls=[
+                        {
+                            "id": "s1",
+                            "name": "web_search",
+                            "arguments": {"query": dirty_query},
+                        }
+                    ]
+                ),
+                FauxChatScript(
+                    tool_calls=[
+                        {
+                            "id": "f1",
+                            "name": "web_fetch",
+                            "arguments": {"source": dirty_source},
+                        }
+                    ]
+                ),
+                FauxChatScript(
+                    tool_calls=[
+                        {
+                            "id": "s2",
+                            "name": "web_search",
+                            "arguments": {"query": huge_query},
+                        }
+                    ]
+                ),
+                FauxChatScript(text="done"),
+            ]
+        }
+    )
+    stderr = io.StringIO()
+
+    code = await run_question(
+        "Question",
+        client=client,
+        ref=CHAT,
+        workspace=tmp_path,
+        preset="research",
+        stdout=io.StringIO(),
+        stderr=stderr,
+        search_provider=providers,
+        fetch_provider=providers,
+    )
+
+    assert code == 0
+    assert providers.searches == [
+        (dirty_query, 5),
+        (huge_query, 5),
+    ]
+    assert providers.fetches == [dirty_source]
+    text = stderr.getvalue()
+    assert secret not in text
+    assert "user:" not in text
+    assert "?token" not in text
+    assert "#frag" not in text
+    assert "#section" not in text
+    assert "\x1b" not in text
+    assert "\u202e" not in text
+    assert "[redacted]" in text
+    assert "https://example.com/search" in text
+    assert "[tool] web_fetch #2 source=https://example.com/doc\n" in text
+    search_lines = [
+        line for line in text.splitlines() if line.startswith("[tool] web_search")
+    ]
+    assert len(search_lines) == 2
+    assert all(line.count("\x1b") == 0 for line in search_lines)
+    huge_parameters = search_lines[1].split(" ", 3)[3]
+    assert len(huge_parameters) == 160
+    assert huge_parameters.endswith("...")
+
+
+async def test_each_run_starts_its_own_sequence_and_state(tmp_path):
+    write_notes(tmp_path)
+    client, _ = make_client(
+        {
+            "chat": [
+                FauxChatScript(
+                    tool_calls=[
+                        {
+                            "id": "call-1",
+                            "name": "read",
+                            "arguments": {"path": "notes.txt"},
+                        }
+                    ]
+                ),
+                FauxChatScript(text="first"),
+                FauxChatScript(
+                    tool_calls=[
+                        {
+                            "id": "call-1",
+                            "name": "read",
+                            "arguments": {"path": "notes.txt"},
+                        }
+                    ]
+                ),
+                FauxChatScript(text="second"),
+            ]
+        }
+    )
+    stderr = io.StringIO()
+    stdout = io.StringIO()
+
+    first = await run_question(
+        "Question",
+        client=client,
+        ref=CHAT,
+        workspace=tmp_path,
+        stdout=stdout,
+        stderr=stderr,
+        find_rg=lambda: None,
+    )
+    second = await run_question(
+        "Question",
+        client=client,
+        ref=CHAT,
+        workspace=tmp_path,
+        stdout=stdout,
+        stderr=stderr,
+        find_rg=lambda: None,
+    )
+
+    assert first == 0
+    assert second == 0
+    assert stdout.getvalue() == "first\nsecond\n"
+    text = stderr.getvalue()
+    assert text.count("[tool] read #1 path=notes.txt") == 2
+    assert "[tool ok] read #1 returned" in text
+    assert "#2" not in text

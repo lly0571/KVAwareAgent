@@ -3,30 +3,35 @@
 The example assembles a fixed tool snapshot from a preset, renders an English
 system prompt from the tools that are actually available, and calls
 :func:`agent_core.agent.agent_loop` once with the bound Chat model. Visible
-answer deltas go to standard output; tool names and errors go to standard
-error without echoing file contents, full arguments or thinking.
+answer deltas go to standard output. Tool call numbers, safe parameter
+summaries, result sizes, errors and notices go to standard error without
+echoing file contents, full arguments or reasoning.
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import json
+import re
 import shutil
 import sys
-from collections.abc import Callable, Sequence
+import unicodedata
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import Any, TextIO
 
 from agent_core.agent import (
     AgentEvent,
     AgentTool,
+    RunEnd,
     RunStopReason,
     TextDelta,
     ToolEnd,
     ToolStart,
     agent_loop,
 )
-from agent_core.ai import AIClient, ModelRef, UserMessage
+from agent_core.ai import AIClient, ModelRef, ToolCall, UserMessage
 from kvagent.tools.coding.bash import create_bash_tool
 from kvagent.tools.coding.edit import create_edit_tool
 from kvagent.tools.coding.grep import create_grep_tool
@@ -280,12 +285,314 @@ def build_system_prompt(
     return "\n".join(lines)
 
 
-def _one_line(text: str, *, limit: int = 300) -> str:
-    """Collapse an error detail to one bounded line for stderr."""
-    first = text.strip().splitlines()[0] if text.strip() else "(no detail)"
-    if len(first) > limit:
-        return first[: limit - 3] + "..."
-    return first
+_SUMMARY_WIDTH = 160
+"""Suggested upper bound on the characters of a tool parameter summary."""
+
+_ERROR_WIDTH = 300
+"""Upper bound on the characters of a one-line error detail."""
+
+_URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"'<>]+")
+_BEARER_RE = re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+")
+_SECRET_FIELD_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|"
+    r"secret|password|passwd|authorization)\s*([=:])\s*[^\s&;,'\"]+"
+)
+_SECRET_FLAG_RE = re.compile(
+    r"(?i)(--?(?:api[_-]?key|token|secret|password|passwd|access[_-]?token|"
+    r"auth[_-]?token|authorization)(?:=|\s+))([^\s'\"]+)"
+)
+_SECRET_TOKEN_RES = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\btvly-[A-Za-z0-9_-]{8,}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{8,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}\b"),
+    re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{8,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{12,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}\b"),
+)
+_SIMPLE_COMMAND_RE = re.compile(r"[A-Za-z0-9_./@%+:,=-]+(?: [A-Za-z0-9_./@%+:,=-]+)*")
+_ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*")
+_SENSITIVE_COMMAND_RE = re.compile(
+    r"(?i)\b(password|passwd|secret|token|api[_-]?key|authorization|"
+    r"credential|bearer)\b"
+)
+
+
+def _strip_url_details(match: re.Match[str]) -> str:
+    """Remove userinfo, query strings and fragments from one URL match."""
+    url = match.group(0)
+    cut = len(url)
+    for marker in ("?", "#"):
+        index = url.find(marker)
+        if index != -1:
+            cut = min(cut, index)
+    url = url[:cut]
+    scheme, separator, rest = url.partition("://")
+    authority, slash, path = rest.partition("/")
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    return f"{scheme}{separator}{authority}{slash}{path}"
+
+
+def _sanitize_inline(text: str) -> str:
+    """Make diagnostic text safe for one terminal line.
+
+    Control and format characters are hidden behind spaces, URL userinfo,
+    query strings and fragments are removed, and common credential forms are
+    redacted.
+    """
+    visible = "".join(
+        " "
+        if unicodedata.category(char).startswith("C") or char in "\u2028\u2029"
+        else char
+        for char in text
+    )
+    visible = _URL_RE.sub(_strip_url_details, visible)
+    visible = _BEARER_RE.sub(r"\1 [redacted]", visible)
+    visible = _SECRET_FIELD_RE.sub(r"\1\2[redacted]", visible)
+    visible = _SECRET_FLAG_RE.sub(r"\1[redacted]", visible)
+    for pattern in _SECRET_TOKEN_RES:
+        visible = pattern.sub("[redacted]", visible)
+    return " ".join(visible.split())
+
+
+def _clip(text: str, limit: int) -> str:
+    """Bound text to at most ``limit`` characters."""
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
+
+
+def _display_value(value: str) -> str:
+    """Format one sanitized value as a single ``key=value`` token."""
+    sanitized = _sanitize_inline(value)
+    if not sanitized:
+        return '""'
+    if any(char.isspace() or char in '"=' for char in sanitized):
+        return json.dumps(sanitized, ensure_ascii=False)
+    return sanitized
+
+
+def _format_parameters(parts: list[tuple[str, str]]) -> str:
+    """Join sanitized parameter pairs into a bounded single-line summary."""
+    return _clip(
+        " ".join(f"{key}={_display_value(value)}" for key, value in parts),
+        _SUMMARY_WIDTH,
+    )
+
+
+def _byte_count(text: str) -> int:
+    """Count UTF-8 bytes of text, tolerating stray surrogate characters."""
+    return len(text.encode("utf-8", errors="replace"))
+
+
+def _string_argument(arguments: dict[str, Any], key: str) -> str | None:
+    """Return a string argument only when its parsed value has that type."""
+    value = arguments.get(key)
+    return value if isinstance(value, str) else None
+
+
+def _integer_argument(arguments: dict[str, Any], key: str) -> int | None:
+    """Return an integer argument only when its parsed value has that type."""
+    value = arguments.get(key)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _describe_command(command: str) -> tuple[str, str | None]:
+    """Return a command name and, when safe, a bounded single-line preview."""
+    stripped = command.strip()
+    if not stripped:
+        return "(empty)", None
+    tokens = stripped.split()
+    executable = next(
+        (token for token in tokens if not _ENV_ASSIGNMENT_RE.fullmatch(token)),
+        None,
+    )
+    if executable is None:
+        return "(empty)", None
+    name = _sanitize_inline(executable.rsplit("/", 1)[-1] or executable) or "(empty)"
+    safe = (
+        _SIMPLE_COMMAND_RE.fullmatch(stripped) is not None
+        and not tokens[0].startswith("-")
+        and "=" not in tokens[0]
+        and _SENSITIVE_COMMAND_RE.search(stripped) is None
+        and _sanitize_inline(stripped) == stripped
+    )
+    if not safe:
+        return name, None
+    return name, _clip(stripped, 80)
+
+
+def _tool_parameters(name: str, arguments: dict[str, Any]) -> list[tuple[str, str]]:
+    """Select documented summary fields from correctly typed arguments."""
+    parts: list[tuple[str, str]] = []
+
+    def add_string(key: str) -> None:
+        value = _string_argument(arguments, key)
+        if value is not None:
+            parts.append((key, value))
+
+    def add_integer(key: str) -> None:
+        value = _integer_argument(arguments, key)
+        if value is not None:
+            parts.append((key, str(value)))
+
+    if name == "read":
+        add_string("path")
+        add_integer("offset")
+        add_integer("limit")
+    elif name == "grep":
+        add_string("pattern")
+        add_string("path")
+        add_string("glob")
+    elif name == "write":
+        add_string("path")
+        content = _string_argument(arguments, "content")
+        if content is not None:
+            parts.append(("bytes", str(_byte_count(content))))
+    elif name == "edit":
+        add_string("path")
+        edits = arguments.get("edits")
+        if isinstance(edits, list):
+            parts.append(("edits", str(len(edits))))
+    elif name == "bash":
+        command = _string_argument(arguments, "command")
+        if command is not None:
+            command_name, preview = _describe_command(command)
+            parts.append(("command", command_name))
+            if preview is not None:
+                parts.append(("preview", preview))
+    elif name == "web_search":
+        add_string("query")
+        add_integer("limit")
+    elif name == "web_fetch":
+        add_string("source")
+        add_integer("offset")
+        add_integer("limit")
+    return parts
+
+
+def _result_detail(name: str, content: str, arguments: dict[str, Any]) -> str:
+    """Summarize a successful result without implying complete output size."""
+    if name == "write":
+        return "wrote file"
+    if name == "edit":
+        edits = arguments.get("edits")
+        if isinstance(edits, list):
+            suffix = "" if len(edits) == 1 else "s"
+            return f"replaced {len(edits)} block{suffix}"
+        return "replaced"
+    if name == "bash":
+        if content == "(no output)":
+            return "succeeded, no output"
+        return f"succeeded, returned {_byte_count(content):,} bytes"
+    if name == "grep":
+        if content == "No matches found.":
+            return "no matches"
+        return f"returned {_byte_count(content):,} bytes"
+    if name == "web_search":
+        if content.startswith("No results found"):
+            return "no results"
+        return f"returned {_byte_count(content):,} bytes"
+    return f"returned {_byte_count(content):,} bytes"
+
+
+def _one_line(text: str, *, limit: int = _ERROR_WIDTH) -> str:
+    """Sanitize and collapse an error detail to one bounded line."""
+    stripped = text.strip()
+    first = stripped.splitlines()[0] if stripped else ""
+    cleaned = _sanitize_inline(first) or "(no detail)"
+    return _clip(cleaned, limit)
+
+
+class _OutputRenderer:
+    """Render one CLI run's events to standard output and error.
+
+    A fresh renderer is created for every run, so call numbers and pending
+    records never leak between runs. Starts and ends are correlated by
+    ``(turn, call.id)``; the displayed number is the short increasing index
+    assigned when the start notification arrives.
+    """
+
+    def __init__(
+        self,
+        *,
+        stdout: TextIO,
+        stderr: TextIO,
+        known_tools: Collection[str],
+    ) -> None:
+        self._out = stdout
+        self._err = stderr
+        self._known_tools = frozenset(known_tools)
+        self._pending: dict[tuple[int, str], int] = {}
+        self._next_sequence = 0
+        self._wrote_text = False
+        self._text_ends_with_newline = True
+
+    def handle(self, event: AgentEvent) -> None:
+        """Render one ordered agent event."""
+        if isinstance(event, TextDelta):
+            self._out.write(event.text)
+            self._out.flush()
+            self._wrote_text = True
+            self._text_ends_with_newline = event.text.endswith("\n")
+        elif isinstance(event, ToolStart):
+            self._next_sequence += 1
+            sequence = self._next_sequence
+            self._pending[(event.turn, event.call.id)] = sequence
+            print(self._start_line(event.call, sequence), file=self._err, flush=True)
+        elif isinstance(event, ToolEnd):
+            self._render_tool_end(event, self._take_sequence(event))
+        elif isinstance(event, RunEnd):
+            self._pending.clear()
+
+    def finish(self) -> None:
+        """Add the trailing answer newline and drop unfinished calls."""
+        if self._wrote_text and not self._text_ends_with_newline:
+            self._out.write("\n")
+            self._out.flush()
+        self._pending.clear()
+
+    def _take_sequence(self, event: ToolEnd) -> int:
+        """Pop the number recorded at start, or allocate one defensively."""
+        key = (event.turn, event.call.id)
+        sequence = self._pending.pop(key, None)
+        if sequence is None:
+            # A call should always start before it ends; keep output ordered
+            # and visible even when an external event source skips the start.
+            self._next_sequence += 1
+            sequence = self._next_sequence
+        return sequence
+
+    def _start_line(self, call: ToolCall, sequence: int) -> str:
+        """Build a call-start line showing only safe parsed parameters."""
+        parameters = ""
+        if call.parse_error is None and call.name in self._known_tools:
+            parts = _tool_parameters(call.name, call.arguments)
+            if parts:
+                parameters = " " + _format_parameters(parts)
+        return f"[tool] {call.name} #{sequence}{parameters}"
+
+    def _render_tool_end(self, event: ToolEnd, sequence: int) -> None:
+        """Print one successful summary or one bounded error line."""
+        if event.result.is_error:
+            detail = _one_line(event.result.content)
+            print(
+                f"[tool error] {event.call.name} #{sequence}: {detail}",
+                file=self._err,
+                flush=True,
+            )
+            return
+        detail = _result_detail(
+            event.call.name, event.result.content, event.call.arguments
+        )
+        print(
+            f"[tool ok] {event.call.name} #{sequence} {detail}",
+            file=self._err,
+            flush=True,
+        )
 
 
 async def run_question(
@@ -311,7 +618,7 @@ async def run_question(
         workspace: Workspace directory for file tools.
         preset: Tool preset to assemble.
         stdout: Stream for visible answer text; defaults to ``sys.stdout``.
-        stderr: Stream for tool names, notices and errors; defaults to
+        stderr: Stream for tool summaries, notices and errors; defaults to
             ``sys.stderr``.
         find_rg: Optional ripgrep lookup override for tests.
         search_provider: Search backend for the research preset.
@@ -339,32 +646,21 @@ async def run_question(
     for notice in notices:
         print(notice, file=err)
 
-    state = {"wrote_text": False, "ends_with_newline": True}
-
-    def on_event(event: AgentEvent) -> None:
-        if isinstance(event, TextDelta):
-            out.write(event.text)
-            out.flush()
-            state["wrote_text"] = True
-            state["ends_with_newline"] = event.text.endswith("\n")
-        elif isinstance(event, ToolStart):
-            print(f"[tool] {event.call.name}", file=err, flush=True)
-        elif isinstance(event, ToolEnd) and event.result.is_error:
-            detail = _one_line(event.result.content)
-            print(f"[tool error] {event.call.name}: {detail}", file=err, flush=True)
-
     system = build_system_prompt(tools, preset=preset, workspace=root)
+    renderer = _OutputRenderer(
+        stdout=out,
+        stderr=err,
+        known_tools=[tool.definition.name for tool in tools],
+    )
     result = await agent_loop(
         [UserMessage(question)],
         stream_fn=client.bind(ref),
         tools=tools,
         system=system,
         max_turns=max_turns,
-        on_event=on_event,
+        on_event=renderer.handle,
     )
-    if state["wrote_text"] and not state["ends_with_newline"]:
-        out.write("\n")
-        out.flush()
+    renderer.finish()
 
     if result.stop_reason is RunStopReason.COMPLETED:
         return 0
