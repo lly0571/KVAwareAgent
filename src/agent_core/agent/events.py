@@ -21,6 +21,9 @@ __all__ = [
     "PhaseChanged",
     "RunEnd",
     "TextDelta",
+    "ThinkingDelta",
+    "ThinkingEnd",
+    "ThinkingStart",
     "ToolEnd",
     "ToolStart",
 ]
@@ -53,6 +56,44 @@ class TextDelta:
     turn: int
     text: str
     type: ClassVar[str] = "text_delta"
+
+
+@dataclass(frozen=True)
+class ThinkingStart:
+    """A block of hidden reasoning began in the model stream.
+
+    Attributes:
+        turn: One-based turn that produced the block.
+    """
+
+    turn: int
+    type: ClassVar[str] = "thinking_start"
+
+
+@dataclass(frozen=True)
+class ThinkingDelta:
+    """A fragment of hidden reasoning forwarded from the model stream.
+
+    Attributes:
+        turn: One-based turn that produced the fragment.
+        text: Hidden reasoning text fragment.
+    """
+
+    turn: int
+    text: str
+    type: ClassVar[str] = "thinking_delta"
+
+
+@dataclass(frozen=True)
+class ThinkingEnd:
+    """A block of hidden reasoning ended in the model stream.
+
+    Attributes:
+        turn: One-based turn that produced the block.
+    """
+
+    turn: int
+    type: ClassVar[str] = "thinking_end"
 
 
 @dataclass(frozen=True)
@@ -101,7 +142,16 @@ class RunEnd:
     type: ClassVar[str] = "run_end"
 
 
-type AgentEvent = PhaseChanged | TextDelta | ToolStart | ToolEnd | RunEnd
+type AgentEvent = (
+    PhaseChanged
+    | TextDelta
+    | ThinkingStart
+    | ThinkingDelta
+    | ThinkingEnd
+    | ToolStart
+    | ToolEnd
+    | RunEnd
+)
 """Any notification passed to an ``on_event`` callback."""
 
 type EventCallback = Callable[[AgentEvent], Awaitable[None] | None]

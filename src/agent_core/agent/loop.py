@@ -1,8 +1,9 @@
 """Bounded tool loop for the Agent Core.
 
 One call to :func:`agent_loop` owns a copy of the supplied history. Each
-turn performs one logical model call, forwards visible text deltas as they
-arrive, and only executes tool calls after the complete stream finished.
+turn performs one logical model call, forwards visible text and reasoning
+deltas as they arrive, and only executes tool calls after the complete
+stream finished.
 Consecutive ``concurrency_safe`` tool calls form a group whose members run
 under a concurrency limit; exclusive calls run alone between groups. Tool
 results are committed together with the assistant request in original call
@@ -27,6 +28,9 @@ from agent_core.agent.events import (
     PhaseChanged,
     RunEnd,
     TextDelta,
+    ThinkingDelta,
+    ThinkingEnd,
+    ThinkingStart,
     ToolEnd,
     ToolStart,
 )
@@ -41,6 +45,9 @@ from agent_core.agent.types import (
 from agent_core.ai.errors import AIError, ConfigError, ProtocolError
 from agent_core.ai.events import StreamDone, StreamError, StreamEvent
 from agent_core.ai.events import TextDelta as AITextDelta
+from agent_core.ai.events import ThinkingDelta as AIThinkingDelta
+from agent_core.ai.events import ThinkingEnd as AIThinkingEnd
+from agent_core.ai.events import ThinkingStart as AIThinkingStart
 from agent_core.ai.types import (
     AssistantMessage,
     Context,
@@ -149,8 +156,10 @@ async def _consume_stream(
 ) -> AssistantMessage:
     """Consume one logical model call and return its terminal message.
 
-    Text deltas are forwarded as they arrive. The stream is always closed
-    before control returns or an exception leaves this coroutine.
+    Text and reasoning deltas are forwarded as they arrive, in stream order.
+    A terminal message never replays reasoning that was already streamed.
+    The stream is always closed before control returns or an exception
+    leaves this coroutine.
     """
     stream = stream_fn(context, RequestOptions())
     try:
@@ -158,6 +167,12 @@ async def _consume_stream(
         async for event in stream:
             if isinstance(event, AITextDelta):
                 await _notify(on_event, TextDelta(turn=turn, text=event.text))
+            elif isinstance(event, AIThinkingStart):
+                await _notify(on_event, ThinkingStart(turn=turn))
+            elif isinstance(event, AIThinkingDelta):
+                await _notify(on_event, ThinkingDelta(turn=turn, text=event.text))
+            elif isinstance(event, AIThinkingEnd):
+                await _notify(on_event, ThinkingEnd(turn=turn))
             elif isinstance(event, StreamDone):
                 message = event.message
                 break
