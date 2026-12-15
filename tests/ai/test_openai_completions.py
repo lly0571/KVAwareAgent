@@ -382,6 +382,48 @@ def qwen_entry(default: str = "on"):
 
 
 @pytest.mark.parametrize(
+    "options",
+    [
+        RequestOptions(reasoning="medium"),
+        RequestOptions(extra_body={"reasoning_effort": "high"}),
+        RequestOptions(extra_body={"chat_template_kwargs": {"enable_thinking": False}}),
+        RequestOptions(
+            extra_body={"chat_template_kwargs": {"reasoning_effort": "off"}}
+        ),
+    ],
+)
+def test_qwen4_rejects_invalid_and_conflicting_controls(options):
+    config = ChatModelConfig(
+        model="m",
+        api="openai-completions",
+        profile="qwen4-reasoning-effort",
+        reasoning=ReasoningConfig(supported=["high"], default="high"),
+    )
+    with pytest.raises(ConfigError, match="reasoning"):
+        build_request_body(config, Context(messages=[UserMessage("go")]), options)
+
+
+def test_qwen4_keeps_explicit_sampling_and_other_template_options():
+    config = ChatModelConfig(
+        model="m",
+        api="openai-completions",
+        profile="qwen4-reasoning-effort",
+        reasoning=ReasoningConfig(supported=["off"], default="off"),
+        extra_body={"chat_template_kwargs": {"preserve_thinking": False}},
+    )
+    body = build_request_body(
+        config,
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(temperature=0, extra_body={"presence_penalty": 0}),
+    )
+    assert body["chat_template_kwargs"] == {
+        "preserve_thinking": False,
+        "reasoning_effort": "off",
+    }
+    assert body["temperature"] == body["presence_penalty"] == 0
+
+
+@pytest.mark.parametrize(
     "level", ["none", "minimal", "low", "medium", "high", "xhigh", "max", "off"]
 )
 def test_openai_effort_levels(level):

@@ -280,6 +280,8 @@ def build_request_body(
         merge_extra_body(body, options.extra_body, source="extra_body")
     if resolved.body:
         merge_extra_body(body, dict(resolved.body), source="reasoning")
+    if profile is not None and profile.finalize_body is not None:
+        profile.finalize_body(body)
     return body
 
 

@@ -9,13 +9,13 @@ covers four concerns:
 * Response extraction: which field carries hidden reasoning text.
 * Replay: whether reasoning text is sent back in later turns.
 
-DeepSeek-style ``reasoning_content`` replay and OpenAI ``reasoning_effort``
-can be added as further profiles without touching the adapters.
+Built-in profiles cover the legacy Qwen thinking switch, Qwen4 template
+effort and OpenAI Chat Completions effort.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -51,6 +51,8 @@ class CompatProfile:
             in order of preference.
         replay_thinking: Whether assistant history sends reasoning text back.
         replay_field: Field used when replaying reasoning text.
+        finalize_body: Optional protocol-specific validation and defaults
+            applied to the merged request before sending.
     """
 
     id: str
@@ -60,6 +62,7 @@ class CompatProfile:
     reasoning_fields: tuple[str, ...] = ("reasoning_content", "reasoning")
     replay_thinking: bool = False
     replay_field: str = "reasoning_content"
+    finalize_body: Callable[[dict[str, Any]], None] | None = None
 
     def levels(self) -> frozenset[str]:
         """Reasoning levels this profile can express."""
