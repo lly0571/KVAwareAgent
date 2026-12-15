@@ -6,7 +6,7 @@
 
 ## 代码结构与调用路径
 
-以 `client.stream(ModelRef("local-chat", "writer"), context)` 为例。沿着一次请求看，关键步骤是解析配置、取得客户端、执行协议转换。
+以 `client.stream(ModelRef("local-chat", "thinker"), context)` 为例。沿着一次请求看，关键步骤是解析配置、取得客户端、执行协议转换。
 
 ```text
 AIClient.stream(ref, context)
@@ -40,7 +40,22 @@ Provider 的 `type` 决定如何连接服务，模型的 `api` 决定如何收�
 | `typesafe` | [`typesafe-system-one`](api/typesafe_system_one.py) | `POST /systemone` |
 | `faux` | `faux-chat` · `faux-embedding` · `faux-rerank` · `faux-decision` | 进程内脚本，按 `model_id` 查找 |
 
-`ModelRef(provider_id, model_id)` 定位 `providers[provider_id].models[model_id]`。示例中的 `local-chat.writer` 和 `local-chat.fast` 都向服务发送 `model: Qwen4-35B-A3B-NVFP4`，各自保留独立的推理和采样默认值。配置时请按上表配对，当前目录加载阶段不会排除所有不兼容的组合。
+`ModelRef(provider_id, model_id)` 定位 `providers[provider_id].models[model_id]`。示例中的 `local-chat.thinker` 和 `local-chat.fast` 都向服务发送 `model: Qwen4-35B-A3B-NVFP4`，各自保留独立的推理和采样默认值。配置时请按上表配对，当前目录加载阶段不会排除所有不兼容的组合。
+
+### 选择推理档位
+
+[本地示例](../../../examples/models.yaml) 使用 [`qwen4-reasoning-effort`](compat/qwen.py)。CLI 默认选用 `fast`（`off`），`--model thinker` 默认使用 `high`。两者均支持 `off / low / high / xhigh`，可通过 `RequestOptions(reasoning="low")` 单次切换。Qwen4 接收 `chat_template_kwargs.reasoning_effort`，关闭时发送 `"off"`。模型在高档位也可能直接回答，`--show-thinking` 仅展示服务实际返回的推理文本。
+
+若部署接受 Chat Completions 的 `reasoning_effort`，可在该模型下使用 [`openai-reasoning-effort`](compat/openai.py)。只列出部署支持的档位，例如以下三档。
+
+```yaml
+profile: openai-reasoning-effort
+reasoning:
+  supported: ["low", "medium", "high"]
+  default: "medium"
+```
+
+此例默认发送 `reasoning_effort="medium"`。传入 `RequestOptions(reasoning="high")` 仅影响当次调用。请移除 `extra_body` 中固定的 `reasoning_effort`，避免与单次覆盖冲突。完整档位与关闭推理的方式见[协议映射](../../../docs/modules/01-llm.md#3-reasoning-与开源模型适配)。
 
 ## 公开 API
 
@@ -149,7 +164,7 @@ async def main() -> None:
 
         context = Context(messages=[UserMessage(f"根据公告回答。{evidence}\n{query}")])
         reply = await client.complete(
-            ModelRef("local-chat", "writer"),
+            ModelRef("local-chat", "thinker"),
             context,
             options=RequestOptions(reasoning="off", temperature=0),
         )
@@ -187,7 +202,7 @@ OpenAI SDK 的自动重试已关闭。AI Layer 默认最多额外尝试两次，
 
 ### 模型默认值与单次覆盖分开
 
-- **推理与采样**由 [Compat Profile](compat/qwen.py) 映射。例如 `qwen-thinking-toggle` 将 `"on"` 和 `"off"` 写入 `chat_template_kwargs.enable_thinking`。采样值按 profile 默认、模型默认、`sampling_by_reasoning`、`RequestOptions` 的顺序覆盖，保留显式的零。
+- **推理与采样**由 [Compat Profile](compat/qwen.py) 映射。旧版开关式部署可继续使用 `qwen-thinking-toggle`，将 `"on"` 和 `"off"` 映射为 `chat_template_kwargs.enable_thinking`。采样值按 profile 默认、模型默认、`sampling_by_reasoning`、`RequestOptions` 的顺序覆盖，保留显式的零。
 - **扩展参数**按路径合并。Chat 拒绝修改已有的不同值，包括模型配置里的普通扩展参数。其余三类允许单次覆盖普通扩展参数，协议管理字段必须与已生成的值一致。Embedding 的 `input` 和 `dimensions` 始终保留给适配器，不能通过 `extra_body` 注入。
 - **用量**保留服务实际报告的值。缺失字段用 `None` 表示，显式报告的零保留为 `0`。`input_tokens` 已含缓存命中部分，`output_tokens` 已含 `reasoning_tokens`，统计时避免重复相加。
 

@@ -15,7 +15,7 @@ AI Layer 为媒体写稿助手和 KVAwareAgent 提供同一套模型目录、Pro
 | `registry.py` | `API_REGISTRY` 与 `PROVIDER_REGISTRY`，以及四类适配器的 `Protocol`。Provider 类型与 API 协议分开注册 |
 | `providers/` | `openai-compatible`、`jina`、`typesafe` 与离线 `faux` 的工厂。工厂负责认证（`api_key_env`）、客户端复用和关闭 |
 | `api/` | `openai_completions`、`openai_embeddings`、`jina_rerank`、`typesafe_system_one`。每个适配器转换请求、流式增量、结果和错误，SDK 类型止于 `api/` |
-| `compat/` | `CompatProfile` 把 reasoning 档位映射为后端字段，并提供采样联动。已内置 `qwen-thinking-toggle` |
+| `compat/` | `CompatProfile` 把 reasoning 档位映射为后端字段，并提供采样联动。内置 Qwen 开关、Qwen4 与 OpenAI 推理档位配置 |
 | `transport/` | `HttpTransport`（HTTPX 客户端、总超时预算、JSON 解析）、`RetryExecutor`（有上限的指数退避、`Retry-After`、截止时间）与统一错误分类 |
 | `types.py / events.py / errors.py` | 统一消息、请求选项、结果、用量、事件与错误层次，隔离第三方 SDK 类型 |
 | `utils/` | `serialize.py` 确定性上下文序列化与前缀摘要；`usage.py` 用量合并（缺失为 `None`，推理 token 不重复累加） |
@@ -24,12 +24,12 @@ Provider 类型与 API 协议分开注册。一个 Provider 可以同时提供�
 
 ## 2. 模型目录与选择
 
-`ModelRef(provider_id, model_id)` 按路径 `providers[provider_id].models[model_id]` 查找配置。下例中的 **`writer` 是用户给一套模型参数起的名字**。它只在 `local` 实例内有意义，名称本身不决定任务类型、模型能力或路由策略。
+`ModelRef(provider_id, model_id)` 按路径 `providers[provider_id].models[model_id]` 查找配置。下例中的 **`thinker` 是用户给一套模型参数起的名字**。它只在 `local` 实例内有意义，名称本身不决定任务类型、模型能力或路由策略。
 
 | 标识 | 示例值 | 在哪里使用 |
 |---|---|---|
 | `provider_id` · Provider 实例 ID | `local` | `providers` 下的键，定位服务地址和认证配置 |
-| `model_id` · 模型配置 ID | `writer` | 该实例的 `models` 下的键，定位协议、后端模型名和默认参数 |
+| `model_id` · 模型配置 ID | `thinker` | 该实例的 `models` 下的键，定位协议、后端模型名和默认参数 |
 | `model` · 后端模型名 | `qwen-local` | 配置中的字段值，写入本例 Chat 请求体的 `model` 字段 |
 | `api` · 协议适配器 ID | `openai-completions` | 指定调用协议，模型目录从注册项读取该配置提供的能力 |
 
@@ -42,23 +42,16 @@ providers:
     base_url: http://localhost:8000/v1
     api_key_env: LOCAL_API_KEY
     models:
-      writer:                  # model_id，由用户命名
+      thinker:                 # model_id，由用户命名
         model: qwen-local      # 后端服务接受的模型名
         api: openai-completions
-        profile: qwen-thinking-toggle
+        profile: qwen4-reasoning-effort
         context_window: 32768
         max_output_tokens: 4096
         supports_tools: true
-        temperature: 0.6
-        top_p: 0.95
-        top_k: 20
-        extra_body:
-          repetition_penalty: 1.05
         reasoning:
-          supported: ["off", "on"]
-          default: "on"
-        sampling_by_reasoning:
-          "off": {temperature: 0.7, top_p: 0.8}
+          supported: ["off", "low", "high", "xhigh"]
+          default: "high"
   retrieval:
     type: openai-compatible
     base_url: http://localhost:8001/v1
@@ -69,9 +62,9 @@ providers:
         dimensions: 1024
 ```
 
-调用 `complete(ModelRef(provider_id="local", model_id="writer"), context)` 时，目录解析到 `providers.local.models.writer`。适配器向 `http://localhost:8000/v1/chat/completions` 发送请求，请求体中包含 `"model": "qwen-local"`。若把 `qwen-local` 直接传给 `model_id`，本例会报配置未找到，因为 `local.models` 下只定义了 `writer`。
+调用 `complete(ModelRef(provider_id="local", model_id="thinker"), context)` 时，目录解析到 `providers.local.models.thinker`。适配器向 `http://localhost:8000/v1/chat/completions` 发送请求，请求体中包含 `"model": "qwen-local"`。若把 `qwen-local` 直接传给 `model_id`，本例会报配置未找到，因为 `local.models` 下只定义了 `thinker`。
 
-同一实例可以再定义 `reviewer`，同样指向 `model: qwen-local`，但使用不同的采样或推理默认值。其他实例也可以使用 `writer` 作为配置 ID。每个业务步骤显式选择完整的 `ModelRef`，无需全局模型分类。允许动态选择时，应用引用由多个 `ModelRef` 组成的路由池。`priority`、`weight`、故障转移和负载均衡均归路由层。
+同一实例可以再定义 `fast`，同样指向 `model: qwen-local`，但使用不同的采样或推理默认值。其他实例也可以使用 `thinker` 作为配置 ID。每个业务步骤显式选择完整的 `ModelRef`，无需全局模型分类。允许动态选择时，应用引用由多个 `ModelRef` 组成的路由池。`priority`、`weight`、故障转移和负载均衡均归路由层。
 
 ### 如何确定调用能力
 
@@ -104,11 +97,20 @@ Provider 类型同样查表：`openai-compatible`（SDK 客户端，`base_url` +
 | 采样联动 | 先解析本次有效档位，再依次合并兼容配置默认值、模型采样值、`sampling_by_reasoning[档位]` 和本次显式覆盖。保留合法的零值。对特定档位禁用的采样参数做校验 |
 | 响应与续轮 | 只转换服务实际返回的推理内容。需要跨工具轮次回传的签名或不透明状态单独保存，限定在兼容的服务与模型内使用，不拼入普通回答或常规 trace |
 
-沿用 `ModelRef(provider_id="local", model_id="writer")`，若本轮覆盖 `reasoning=off`，得到 `temperature=0.7, top_p=0.8, top_k=20`。若本轮还指定 `temperature=0`，最终值为零。下一轮没有覆盖时恢复模型默认。适配器负责将 `top_k` 等扩展字段放入实际请求所需的位置。
+沿用 `ModelRef(provider_id="local", model_id="thinker")`，若本轮覆盖 `reasoning=off`，得到 `temperature=0.7, top_p=0.8, top_k=20`。若本轮还指定 `temperature=0`，最终值为零。下一轮没有覆盖时恢复模型默认。适配器负责将 `top_k` 等扩展字段放入实际请求所需的位置。
 
-已内置 `qwen-thinking-toggle`，并在 vLLM 上的 `Qwen4-35B-A3B` 验证：开关写入 `chat_template_kwargs.enable_thinking`，推理内容从 `delta.reasoning`（兼容 `reasoning_content`）读取，Qwen 模板会丢弃历史中的推理内容，因此默认不回传。`delta.reasoning` 是 vLLM 对 Qwen4 的扩展字段，不是 OpenAI 标准字段，适配器通过 `CompatProfile.reasoning_fields` 按顺序探测。DeepSeek 的 `reasoning_content` 回传和 OpenAI `reasoning_effort` 可按同一结构追加 profile。
+[`qwen4-reasoning-effort`](../../src/agent_core/ai/compat/qwen.py) 按 [Qwen4-35B-A3B 模型卡](https://huggingface.co/Qwen/Qwen4-35B-A3B#thinking-control) 将 `off / low / high / xhigh` 写入 `chat_template_kwargs.reasoning_effort`。上游默认 `high`，简单问题可能直接作答。该 Profile 拒绝顶层 `reasoning_effort` 和与档位冲突的 `enable_thinking`。仅支持布尔开关的部署可继续选 `qwen-thinking-toggle`。
 
-Chat 的 `extra_body` 与适配器生成的字段按路径合并。目标路径已是非字典值且新值不同时，在发送前报 `ConfigError`。相等则放行。切换思考档位会改变输入模板，应用需用 `utils.serialize.context_digest(context, namespace=...)` 重新计算复用边界。
+| Qwen4 档位 | temperature | top_p | top_k | min_p | presence_penalty | repetition_penalty |
+|---|---:|---:|---:|---:|---:|---:|
+| `low / high / xhigh` | 1.0 | 0.95 | 20 | 0.0 | 0.0 | 1.0 |
+| `off` | 0.7 | 0.8 | 20 | 0.0 | 1.5 | 1.0 |
+
+这些是 Profile 的采样默认值。示例 `fast` 显式配置的 `temperature=0, top_p=1, top_k=1` 继续优先。流式解析兼容 `delta.reasoning_content` 和 `delta.reasoning`。[上游编码器](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/encoding_qwen4.py) 的 `preserve_thinking` 控制模板如何保留收到的历史推理。当前客户端沿用原有策略，默认不把 `AssistantMessage.thinking` 写回请求。
+
+[`openai-reasoning-effort`](../../src/agent_core/ai/compat/openai.py) 将档位写入 [Chat Completions 的 `reasoning_effort`](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)。可用值为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh` 和 `max`。具体模型可能只支持其中几档，按部署能力填写 `reasoning.supported`。若要沿用统一的 `"off"`，需显式声明它，发送时映射为 `"none"`。省略整个 `reasoning` 段时，Profile 不添加该字段。该 Profile 不设置 Qwen 模板开关或采样默认值。
+
+加载目录时检查 Profile 是否能映射所有声明的档位。调用时，`RequestOptions(reasoning="high")` 仅能选择模型已声明的档位。Chat 的 `extra_body` 与适配器生成的字段按路径合并。目标路径已是非字典值且新值不同时，在发送前报 `ConfigError`。相等则放行。切换思考档位会改变输入模板，应用需用 `utils.serialize.context_digest(context, namespace=...)` 重新计算复用边界。
 
 Embedding、Rerank 和 Decision 也支持 `extra_body`。单次调用按路径覆盖模型默认的扩展参数，保留未覆盖的子字段。协议字段由适配器管理。例如，Embedding 的 `input` 和 `dimensions` 不能通过扩展参数注入，Rerank 的 `top_n` 由 `top_k` 决定，Decision 的 `state` 和 `questions` 不允许追加子字段。冲突会在发送前触发 `ConfigError`。Faux 在调用记录中保存合并后的扩展参数。
 
