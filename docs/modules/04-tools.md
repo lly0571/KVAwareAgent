@@ -1,18 +1,60 @@
 # 04 · 内置工具与 MCP
 
-[模块索引](../README.md) · 拟放在 `tools/` · 对照 Pi 的 `packages/coding-agent/src/core/tools/`
+[模块索引](../README.md) · [Agent Core](02-agent-core.md) · [Pi 工具参考版本 a56b83d2](https://github.com/earendil-works/pi/tree/a56b83d24fd53c77a2640c3e0680c3190661caa6/packages/coding-agent/src/core/tools)
 
 两套预设使用同一个工具接口。Research 负责检索和核对证据，Coding 保留 Pi 的文件和命令工具。每个会话只暴露预设允许的集合。MCP 客户端在此接入外部工具，对外导出 Agent 见 [08](08-interfaces.md)。
 
+## 实现顺序
+
+[agent_loop](../../src/agent_core/agent/loop.py) 已支持串行回填与 `concurrency_safe` 安全分组并行。下表 1–4 项已落地：Coding 工具位于 [`src/kvagent/tools/coding/`](../../src/kvagent/tools/coding)，Research 位于 [`src/kvagent/tools/research/`](../../src/kvagent/tools/research)，示例 CLI 位于 [`examples/minimal_agent.py`](../../examples/minimal_agent.py)；`src/kvagent` 已加入 [wheel 包清单](../../pyproject.toml)，Core 仍可独立使用。离线与本地模型结果见 [Phase 2 基础工具验收记录](../acceptance/phase2-basic-tools.md)。
+
+| 顺序 | 交付 | 状态与验收 |
+|---|---|---|
+| 1 · Phase 2 | 工作区文本 `read`、`grep` | 已实现：[read.py](../../src/kvagent/tools/coding/read.py) 分页、输出上限和路径边界；[grep.py](../../src/kvagent/tools/coding/grep.py) 封装本地 `rg`，缺失时省略并提示。Faux 驱动真实文件，检查第二轮输入与按 ID 回填 |
+| 2 · Phase 2 | [示例 CLI](../../examples/minimal_agent.py) | 已实现 readonly / coding / research 预设。本地 Chat 已跑通 `read`/`grep` 真实调用、按 ID 回填与最终回答，见[集成测试](../../tests/integration/test_agent_read.py) |
+| 3 · Research | `web_search`、`web_fetch` | 已实现协议与 [TavilyProvider](../../src/kvagent/tools/research/providers/tavily.py)，离线用固定语料与 HTTPX 模拟响应测试；真实 Tavily 集成测试默认跳过，需显式开启 |
+| 4 · Coding | `write`、`edit`，再加 `bash` | 已实现，见 [write.py](../../src/kvagent/tools/coding/write.py)、[edit.py](../../src/kvagent/tools/coding/edit.py)、[bash.py](../../src/kvagent/tools/coding/bash.py)。临时工作区验证写后读、编辑冲突整批失败、命令取消和输出截断 |
+
+先落地 `read`，因为它能用一个临时文件验证真实 I/O、工具协议和模型续轮，无需搜索服务或写权限。并行工具已按 [Agent Core](02-agent-core.md) 实现：`AgentTool.concurrency_safe` 默认独占，`agent_loop(max_tool_concurrency=...)` 限制组内并发；首版只对 `read`、`grep`、`web_search`、`web_fetch` 开放。进度推送、MCP 客户端池和按 KV 预算合并工具仍后置。
+
 ## 工具定义与执行
 
-```text
-AgentTool = name + description + parameters + prompt_snippet + prompt_guidelines
-execute(call_id, arguments, cancellation, on_update) → ToolResult
-ToolResult = call_id + content + is_error + metadata
-```
+沿用现有 [AgentTool](../../src/agent_core/agent/types.py) 和 [ToolDefinition](../../src/agent_core/ai/types.py)。应用用工厂函数绑定工作区、超时或检索后端，向 `agent_loop(tools=...)` 传入工具列表。
 
-保留模型可见的英文说明、参数名和错误提示。Python 内部字段可用蛇形命名，发给模型的 Schema 保持参考拼写。元数据承载来源、截断状态、耗时和完整输出位置，只有模型需要的信息才进入上下文。执行前校验参数、权限和预算。取消或超时需终止实际工作并回收句柄。
+| 字段 | 当前约定 |
+|---|---|
+| `definition` | `ToolDefinition(name, description, parameters)`，声明模型看到的名称、英文说明和 JSON Schema |
+| `execute` | 异步接收已校验的参数字典，成功返回文本。失败抛出带可操作提示的普通异常。外部取消清理后继续传播 |
+| `concurrency_safe` | 默认 `False`（独占）。为 `True` 时，连续调用可进入同一安全组按上限并发；工具实现仍需保护跨会话共享资源 |
+
+调用 ID、Schema 校验、`ToolResultMessage` 和结果排序由循环统一管理。工具负责业务约束，例如实际路径是否允许访问。不能把失败包装成普通成功字符串，返回空搜索集合则属于正常结果。提示片段和指导语归[应用的 Prompt 组装](03-context.md)。现有接口不传入调用 ID、进度回调或独立取消令牌，也不要求返回结构化元数据。
+
+Coding 工具保留 Pi 的参数拼写和适用的英文说明。用快照标出工作区限制、文本模式等差异，不向模型宣告未实现的能力。复用上游文本、源码或测试样例时记录来源、提交和修改，保留版权及许可。模型需要的来源、分页提示和截断信息写入返回文本。
+
+### 与 Pi a56b83d2 的差异
+
+工具定义和提示快照位于 [tests/agent/snapshots/](../../tests/agent/snapshots)，由 CLI 测试与实际请求对照。模块 docstring 记录了来源、提交和 MIT 许可。
+
+| 工具 | 保留 | 首版差异 |
+|---|---|---|
+| `read` | `path/offset/limit`、分页提示 | 只读工作区内 UTF-8 普通文件，不支持图片；解析符号链接并拒绝越界路径；首行超限时报告行号与字节上限 |
+| `grep` | `pattern/path/glob/ignoreCase/literal/context/limit` | 封装本机 `rg`，装配时探测，缺失时提示并省略；输出相对路径，受命中数和 50 KiB 限制。前置上下文超限时优先显示首条命中并提示截断 |
+| `write` | `path/content` | 仅工作区内；按规范路径串行，同目录临时文件原子替换，失败清理 |
+| `edit` | `path/edits[{oldText,newText}]` | 精确匹配，不做模糊匹配；整批校验后一次原子写入，写入前确认文件未被外部改动 |
+| `bash` | `command/timeout` | 绑定工作区执行，合并输出保留尾部；超限时完整输出写入受控临时文件；仅通过 coding 预设显式开启 |
+| `web_search` / `web_fetch` | 新增 Research 工具 | 参数与输出格式和具体后端无关；在线用 URL 作为 `source`，固定语料用稳定文档 ID |
+
+## Phase 2 验收场景
+
+临时工作区的 `meeting.txt` 写入一个每次测试新生成的房间号。只告诉模型文件名和要查的字段，工具清单只含 `read`。从事件和实际请求历史分别检查以下三件事。
+
+1. 第一轮请求读取该文件，完整流关闭后才执行。工具确实返回测试值。
+2. 第二轮输入中的助手调用和 `ToolResultMessage` ID 一致，工具结果来自文件，CLI 没有自行追加消息或发起第二次推理。
+3. 最终回答包含测试值，运行以 `COMPLETED` 结束，正文只展示一次。仅有正确答案或仅有 `ToolStart` 都不足以证明工具实际执行。
+
+离线测试由 Faux 指定调用，读取真实临时文件。集成测试用 [示例目录](../../examples/models.yaml) 中的 `local-chat/fast`，让模型自行决定调用。两者分别记录，Phase 1 的模型接口验收不计作本项结果。
+
+该场景已由 [tests/tools/test_read.py](../../tests/tools/test_read.py)、[tests/agent/test_cli.py](../../tests/agent/test_cli.py) 与 [tests/integration/test_agent_read.py](../../tests/integration/test_agent_read.py) 覆盖。集成测试在模型没有调用工具时直接失败，只猜中随机值不计为通过；代码定位场景额外验证先 `grep` 再按行号 `read`，且首个 `grep` 结果不含答案。
 
 ## Research 工具
 
@@ -23,14 +65,16 @@ ToolResult = call_id + content + is_error + metadata
 
 固定语料和在线搜索共用接口，运行记录注明检索后端、索引版本和参数。固定语料模式只接受本地文档 ID，遇到缺失文档返回明确错误。在线模式限制响应大小、超时和可访问目标。网页内容一律作为资料处理，不能改变工具权限。Research 默认不开放 Shell 或写文件。
 
+Tavily 的 `web_search` 和 `web_fetch` 共用错误分类。Provider 先按 HTTP 状态码判断请求是否成功，保留错误类型、状态码和可重试标记。工具向模型和 CLI 返回预定义的错误说明，避免转发代理错误正文、网络异常原文或 HTTP 200 响应中 `failed_results` 的错误详情。
+
 ## Coding 工具
 
 | 工具 | 首版应观察到的行为 |
 |---|---|
-| `read` | 文本从 1 开始按行分页，支持 `offset/limit`。从开头保留内容，截断时提示下一次读取位置 |
-| `bash` | 在会话工作目录执行，合并输出并保留尾部。超长输出存临时文件，返回位置或保存失败原因 |
-| `edit` | 接收 `path` 与 `edits[{oldText,newText}]`，同批替换基于原文件。匹配不唯一或区间重叠时整批失败 |
-| `write` | 创建或覆盖文件，按需创建父目录。与 `edit` 共用按路径串行的写队列 |
+| `read(path, offset?, limit?)` | 限工作区内 UTF-8 普通文件。起始行从 1 计，按行分页，截断时提示下一次读取位置。单行本身超限时给出明确提示，避免重复请求同一页 |
+| `bash(command, timeout?)` | 在会话工作目录执行，合并输出并保留尾部。Shell 退出后清理仍持有管道的同组进程，限时等待输出结束。超长输出存入临时文件，成功关闭后才返回路径。创建、写入、刷新或关闭失败时尝试删除残缺文件，保留输出尾部、命令状态和保存失败原因 |
+| `edit(path, edits)` | 接收 `edits[{oldText,newText}]`，同批替换基于原文件。匹配不唯一或区间重叠时整批失败 |
+| `write(path, content)` | 创建或覆盖文件，按需创建父目录。新文件遵循进程 umask，替换时保留原权限。与 `edit` 共用路径锁，取消时等待已启动的原子写入完成再释放锁 |
 | `grep / find / ls` | 按预设启用，限制结果数并报告截断，避免默认重复声明相似工具 |
 
 对照 Pi 快照，`read` 与 `bash` 的文本截断初值为 2,000 行或 50 KiB，任一先到即截断。默认 Coding 四件套为 `read / bash / edit / write`。图像读取按模型支持情况另测。启用 Shell 需使用受信或隔离的工作区，文件工具的路径校验无法约束任意 Shell 命令。

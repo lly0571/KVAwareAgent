@@ -8,7 +8,7 @@
 2. 从 [README](README.md) 确认当前阶段，从 [架构索引](docs/README.md) 找到相关模块。只读本次任务涉及的设计与验收用例。历史草案位于本地忽略目录，当前设计以 `docs/modules/` 为准。
 3. 对照现有代码、测试和配置确认实现状态。设计稿中的路径、命令、阈值和示例均可能尚未落地。发现行为与文档不一致时说明差异，并在本次改动范围内同步更新。
 
-当前处于工程初始化阶段。首个可运行目标是 **Chat 适配器 → 最小 Agent Loop → 基础工具 → 示例 CLI**。用真实模型跑通一次工具调用、结果回填和最终回答。随后完善 Skills、MCP、会话持久化和评测基线，再实现 KV 调度与多端接入。按当前任务推进，避免提前搭建后续阶段的空模块。
+当前处于 Phase 2。AI Layer、最小 Agent Loop 与基础工具（工作区 `read / grep / write / edit / bash`、Research `web_search / web_fetch`、示例 CLI 与并行工具调用）已实现并通过离线测试，本地 Chat 的 read/grep 集成验收已通过。下一步完善上下文管理、Skills、MCP、会话持久化和评测基线，再实现 KV 调度与多端接入。按当前任务推进，避免提前搭建后续阶段的空模块。
 
 ## 架构和依赖方向
 
@@ -17,7 +17,7 @@
 | 设计入口 | 修改时保持的边界 |
 |---|---|
 | [01 AI Layer](docs/modules/01-llm.md) | Provider 工厂管理服务实例和客户端，API 适配器转换请求、流与错误。厂商 SDK 类型止于适配器。先实现 Chat 和离线 Faux，再扩展 Embedding、Rerank、Decision，语音能力后置。 |
-| [02 Agent Core](docs/modules/02-agent-core.md) | 用 Python 原生异步循环保留 Pi 的事件、插话、追加与取消语义。通过 `stream_fn`、`AgentTool`、`transform_context` 和工具前后钩子扩展。Core 可独立运行，不导入 Router、SQLite、Daemon 或 UI。 |
+| [02 Agent Core](docs/modules/02-agent-core.md) | 当前通过 `stream_fn`、`AgentTool` 和只读的 `on_event` 回调接入。上下文变换、工具钩子、插话与追加后续实现。Core 可独立运行，不导入 Router、SQLite、Daemon 或 UI。 |
 | [03 上下文](docs/modules/03-context.md) · [04 工具](docs/modules/04-tools.md) | Research 与 Coding 共享循环。应用组装 Prompt、Skills 和获准工具。工具参数先校验，结果按原调用 ID 和顺序回填。禁止执行截断的工具调用。 |
 | [05 运行时](docs/modules/05-runtime.md) · [08 接入](docs/modules/08-interfaces.md) | 示例 CLI 可直接运行 Core。多会话阶段由单个 Daemon 持有会话、连接池和调度预算。正式 CLI、WebUI、ACP 与 MCP 桥通过协议接入。 |
 | [06 准入](docs/modules/06-admission.md) · [07 路由](docs/modules/07-routing.md) | Router 负责准入、亲和、优先级、权重和外溢。首轮单卡实验只读引擎指标。只有配置和会话都明确允许时才能向云端发送上下文。 |
@@ -27,7 +27,7 @@
 
 - `ModelRef(provider_id, model_id)` 定位一条用户配置，`model` 是发给后端的名称。`api` 注册项决定调用能力。不要增加重复的 `kind` 或按模型名称猜测能力。
 - 采样、reasoning 和 `extra_body` 默认值归模型配置。单次覆盖不得污染其他请求。保留显式的零值，缓存反馈缺失记为 `None`。
-- 每次推理只由一层执行重试。已交付有效增量后不自动重放。取消和异常都要关闭流、回收租约。等待工具期间不占推理槽，每次运行只发一次 `agent_end`。
+- 每次推理只由一层执行重试。已交付有效增量后不自动重放。取消和异常都要关闭流、回收租约。等待工具期间不占推理槽，每次运行只发一次 `RunEnd`。
 - 会话固定预设版本和工具快照。静态前缀保持确定性，避免注入动态时间或随机 ID。Compact 保持工具请求与结果成对，更新复用估计，不假定 GPU 缓存已释放。
 
 ## 开发环境
