@@ -1,4 +1,4 @@
-# 本地模型目录示例：四类能力均指向本机服务。
+# 本地模型目录示例：四类能力指向本机服务，另含 DeepSeek 云端 API。
 #
 # 复制为 models.yaml 后按需修改。密钥只从环境变量读取（api_key_env），
 # 本地服务允许无密钥访问，所以这里不配置认证。
@@ -35,6 +35,40 @@ providers:
         temperature: 0
         top_p: 1
         top_k: 1
+
+  # DeepSeek 官方云端 API。密钥从 DEEPSEEK_API_KEY 环境变量读取，
+  # 未设置时构造该 Provider 会报 AuthenticationError。
+  # 思考默认开启（high），off 发送 reasoning_effort: none；工具续轮
+  # 由 Profile 回传历史 reasoning_content。参见
+  # https://api-docs.deepseek.com/guides/thinking_mode/
+  deepseek:
+    type: openai-compatible
+    base_url: https://api.deepseek.com
+    api_key_env: DEEPSEEK_API_KEY
+    models:
+      flash:
+        model: deepseek-flash
+        api: openai-completions
+        profile: deepseek-reasoning-effort
+        context_window: 1000000
+        max_output_tokens: 393216
+        reasoning:
+          supported: ["off", "low", "high", "max"]
+          default: "high"
+
+  # vLLM 本地服务的 MiniCPM。注意 18002 端口原为 local-rerank 使用。
+  local-minicpm:
+    type: openai-compatible
+    base_url: http://localhost:18002/v1
+    models:
+      thinker:
+        model: MiniCPM5-15B-A2.5B-GPTQ
+        api: openai-completions
+        profile: qwen-thinking-toggle
+        context_window: 131072
+        reasoning:
+          supported: ["off", "on"]
+          default: "on"
 
   local-embedding:
     type: openai-compatible

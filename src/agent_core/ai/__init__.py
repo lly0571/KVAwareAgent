@@ -12,6 +12,7 @@ and provider type.
 
 from agent_core.ai import compat as _compat  # noqa: F401
 from agent_core.ai.client import AIClient, BoundModel
+from agent_core.ai.compat import deepseek as _deepseek  # noqa: F401  (registers profile)
 from agent_core.ai.compat import openai as _openai  # noqa: F401  (registers profile)
 from agent_core.ai.compat import qwen as _qwen  # noqa: F401  (registers profile)
 from agent_core.ai.errors import (

@@ -57,6 +57,8 @@ reasoning:
 
 此例默认发送 `reasoning_effort="medium"`。传入 `RequestOptions(reasoning="high")` 仅影响当次调用。请移除 `extra_body` 中固定的 `reasoning_effort`，避免与单次覆盖冲突。完整档位与关闭推理的方式见[协议映射](../../../docs/modules/01-llm.md#3-reasoning-与开源模型适配)。
 
+DeepSeek 官方 API 使用 [`deepseek-reasoning-effort`](compat/deepseek.py)，档位为 `off / low / high / max`；`off` 发送顶层 `reasoning_effort="none"`，其余原样发送。示例 `deepseek/flash` 默认 `high`，`max_output_tokens` 按官方最大值设为 384K。该 Profile 从 `reasoning_content` 提取思考文本，并在历史 assistant 消息中回传 `reasoning_content`，以满足带 `tools` 的 DeepSeek 请求；它还会拒绝不支持的 `top_k` 与互相矛盾的 `thinking` 开关。详见 [DeepSeek 思考模式文档](https://api-docs.deepseek.com/guides/thinking_mode/)。
+
 ## 公开 API
 
 从 `agent_core.ai` 导入公共接口。用 `AIClient.from_yaml(path)` 或 `AIClient.from_dict(data)` 创建客户端，推荐在 `async with` 内复用。首次使用某个 Provider 时才构造实例并读取 `api_key_env` 指向的环境变量，退出时关闭已创建和注入的实例。

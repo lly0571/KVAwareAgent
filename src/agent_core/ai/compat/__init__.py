@@ -10,7 +10,7 @@ covers four concerns:
 * Replay: whether reasoning text is sent back in later turns.
 
 Built-in profiles cover the legacy Qwen thinking switch, Qwen4 template
-effort and OpenAI Chat Completions effort.
+effort, OpenAI Chat Completions effort and DeepSeek thinking mode.
 """
 
 from __future__ import annotations

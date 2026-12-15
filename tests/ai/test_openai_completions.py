@@ -38,6 +38,7 @@ from agent_core.ai.models import (
     ModelCatalog,
     ModelEntry,
     ModelRef,
+    OpenAICompatibleProviderConfig,
     ReasoningConfig,
 )
 from agent_core.ai.providers.openai_compatible import OpenAICompatibleProvider
@@ -543,6 +544,226 @@ def test_openai_effort_unconfigured_leaves_server_default():
         config, Context(messages=[UserMessage("go")]), RequestOptions()
     )
     assert "reasoning_effort" not in body
+
+
+_DEEPSEEK_LEVELS = ["off", "low", "high", "max"]
+
+
+def deepseek_config(default: str = "high") -> ChatModelConfig:
+    return ChatModelConfig(
+        model="m",
+        api="openai-completions",
+        profile="deepseek-reasoning-effort",
+        reasoning=ReasoningConfig(supported=list(_DEEPSEEK_LEVELS), default=default),
+    )
+
+
+def deepseek_entry(default: str = "high") -> ModelEntry:
+    return make_entry(
+        profile="deepseek-reasoning-effort",
+        reasoning=ReasoningConfig(supported=list(_DEEPSEEK_LEVELS), default=default),
+    )
+
+
+def test_example_deepseek_preset():
+    catalog = ModelCatalog.from_yaml(Path(__file__).parents[2] / "examples/models.yaml")
+    provider = catalog.provider_config("deepseek")
+    assert isinstance(provider, OpenAICompatibleProviderConfig)
+    assert provider.base_url == "https://api.deepseek.com"
+    assert provider.api_key_env == "DEEPSEEK_API_KEY"
+    config = catalog.resolve(ModelRef("deepseek", "flash")).config
+    assert isinstance(config, ChatModelConfig)
+    assert config.model == "deepseek-flash"
+    assert config.profile == "deepseek-reasoning-effort"
+    assert config.context_window == 1_000_000
+    assert config.max_output_tokens == 393_216
+    assert config.reasoning is not None
+    assert config.reasoning.supported == _DEEPSEEK_LEVELS
+    assert config.reasoning.default == "high"
+    body = build_request_body(
+        config, Context(messages=[UserMessage("go")]), RequestOptions()
+    )
+    assert body["reasoning_effort"] == "high"
+    assert body["max_tokens"] == 393_216
+    assert body["stream_options"] == {"include_usage": True}
+    assert "top_k" not in body
+    assert "chat_template_kwargs" not in body
+
+
+@pytest.mark.parametrize(
+    ("level", "effort"),
+    [
+        ("off", "none"),
+        ("low", "low"),
+        ("high", "high"),
+        ("max", "max"),
+        (None, "high"),
+    ],
+)
+def test_deepseek_reasoning_effort_wire_levels(level, effort):
+    body = build_request_body(
+        deepseek_config(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(reasoning=level),
+    )
+    assert body["reasoning_effort"] == effort
+    assert "thinking" not in body
+
+
+def test_deepseek_profile_without_reasoning_leaves_server_default():
+    config = ChatModelConfig(
+        model="m", api="openai-completions", profile="deepseek-reasoning-effort"
+    )
+    body = build_request_body(
+        config, Context(messages=[UserMessage("go")]), RequestOptions()
+    )
+    assert "reasoning_effort" not in body
+
+
+def test_deepseek_replays_reasoning_content_in_tool_history():
+    context = Context(
+        messages=[
+            UserMessage("go"),
+            AssistantMessage(
+                content="",
+                thinking="Need weather first.",
+                tool_calls=[
+                    ToolCall(
+                        id="call_1",
+                        name="get_weather",
+                        raw_arguments='{"city": "SF"}',
+                    )
+                ],
+            ),
+            ToolResultMessage(
+                tool_call_id="call_1", tool_name="get_weather", content="sunny"
+            ),
+            AssistantMessage(content="It is sunny.", thinking="The tool says sunny."),
+            UserMessage("Thanks"),
+        ],
+        tools=[ToolDefinition(name="get_weather", description="weather")],
+    )
+    body = build_request_body(deepseek_config(), context, RequestOptions())
+    assert body["messages"][1] == {
+        "role": "assistant",
+        "content": "",
+        "reasoning_content": "Need weather first.",
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "arguments": '{"city": "SF"}',
+                },
+            }
+        ],
+    }
+    assert body["messages"][3] == {
+        "role": "assistant",
+        "content": "It is sunny.",
+        "reasoning_content": "The tool says sunny.",
+    }
+    plain = build_request_body(
+        ChatModelConfig(model="m", api="openai-completions"), context, RequestOptions()
+    )
+    assert "reasoning_content" not in plain["messages"][1]
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (RequestOptions(top_k=1), "top_k"),
+        (RequestOptions(extra_body={"reasoning_effort": "turbo"}), "reasoning_effort"),
+        (RequestOptions(extra_body={"thinking": "disabled"}), "thinking"),
+        (RequestOptions(extra_body={"thinking": {"type": "auto"}}), "thinking"),
+        (
+            RequestOptions(extra_body={"thinking": {"type": "disabled"}}),
+            "conflicts",
+        ),
+        (
+            RequestOptions(
+                reasoning="off", extra_body={"thinking": {"type": "enabled"}}
+            ),
+            "conflicts",
+        ),
+    ],
+)
+def test_deepseek_rejects_invalid_or_conflicting_controls(options, message):
+    with pytest.raises(ConfigError, match=message):
+        build_request_body(
+            deepseek_config(),
+            Context(messages=[UserMessage("go")]),
+            options,
+        )
+
+
+def test_deepseek_accepts_consistent_thinking_toggle():
+    body = build_request_body(
+        deepseek_config(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(reasoning="off", extra_body={"thinking": {"type": "disabled"}}),
+    )
+    assert body["reasoning_effort"] == "none"
+    assert body["thinking"] == {"type": "disabled"}
+
+
+async def test_deepseek_streams_thinking_and_replays_it_next_turn():
+    tools = [ToolDefinition(name="get_weather", description="weather")]
+    first_body = sse(
+        delta_chunk(reasoning_content="Need weather first."),
+        delta_chunk(
+            tool_calls=[
+                {
+                    "index": 0,
+                    "id": "call_1",
+                    "function": {"name": "get_weather", "arguments": '{"city": "SF"}'},
+                }
+            ],
+            finish_reason="tool_calls",
+        ),
+    )
+    recorder = RequestRecorder()
+    provider = make_provider(
+        recorder.handler_for([ok_handler(first_body), ok_handler(OK_BODY)])
+    )
+    try:
+        events = await collect(
+            ADAPTER,
+            provider,
+            deepseek_entry(),
+            Context(messages=[UserMessage("go")], tools=tools),
+            RequestOptions(),
+        )
+        done = events[-1]
+        assert isinstance(done, StreamDone)
+        assert done.message.thinking == "Need weather first."
+        assert [call.id for call in done.message.tool_calls] == ["call_1"]
+        assert recorder.bodies[0]["reasoning_effort"] == "high"
+
+        second_events = await collect(
+            ADAPTER,
+            provider,
+            deepseek_entry(),
+            Context(
+                messages=[
+                    UserMessage("go"),
+                    done.message,
+                    ToolResultMessage(
+                        tool_call_id="call_1", tool_name="get_weather", content="sunny"
+                    ),
+                ],
+                tools=tools,
+            ),
+            RequestOptions(),
+        )
+        assert isinstance(second_events[-1], StreamDone)
+        assert (
+            recorder.bodies[1]["messages"][1]["reasoning_content"]
+            == "Need weather first."
+        )
+    finally:
+        await provider.close()
 
 
 async def test_reasoning_default_on_uses_qwen_sampling() -> None:

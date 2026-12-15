@@ -26,3 +26,6 @@ __pycache__/
 *.sqlite3-wal
 *.sqlite3-shm
 /evals/reports/**/trace.jsonl
+
+
+.vscode
