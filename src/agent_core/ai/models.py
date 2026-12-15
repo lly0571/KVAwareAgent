@@ -13,7 +13,7 @@ Example:
             type: openai-compatible
             base_url: http://localhost:18001/v1
             models:
-              writer:                 # model_id chosen by the user
+              thinker:                # model_id chosen by the user
                 model: Qwen4-35B-A3B-NVFP4
                 api: openai-completions
 """

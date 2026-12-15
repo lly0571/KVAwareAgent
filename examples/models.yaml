@@ -12,28 +12,25 @@ providers:
     base_url: http://localhost:18001/v1
     timeout: 600
     models:
-      # 默认开启思考，适合需要推理的写稿与检索总结。
-      writer:
+      # Qwen4 将档位写入 chat_template_kwargs.reasoning_effort。
+      # https://huggingface.co/Qwen/Qwen4-35B-A3B#thinking-control
+      thinker:
         model: Qwen4-35B-A3B-NVFP4
         api: openai-completions
-        profile: qwen-thinking-toggle
-        context_window: 460000
-        max_output_tokens: 4096
+        profile: qwen4-reasoning-effort
+        context_window: 524288
+        max_output_tokens: 32768
         reasoning:
-          supported: ["off", "on"]
-          default: "on"
-        # 采样默认值来自 qwen-thinking-toggle：on → 0.6/0.95/20，off → 0.7/0.8/20。
-        # 这里只列模型级覆盖，单次调用可再覆盖且不污染配置。
-        extra_body:
-          repetition_penalty: 1.0
+          supported: ["off", "low", "high", "xhigh"]
+          default: "high"
 
       # 同一后端模型的第二套配置：关闭思考、确定性采样，用于工具路由与分类。
       fast:
         model: Qwen4-35B-A3B-NVFP4
         api: openai-completions
-        profile: qwen-thinking-toggle
+        profile: qwen4-reasoning-effort
         reasoning:
-          supported: ["off", "on"]
+          supported: ["off", "low", "high", "xhigh"]
           default: "off"
         temperature: 0
         top_p: 1

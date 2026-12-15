@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 
 import httpx
 import pytest
@@ -379,6 +380,50 @@ def qwen_entry(default: str = "on"):
         profile="qwen-thinking-toggle",
         reasoning=ReasoningConfig(supported=["on", "off"], default=default),
     )
+
+
+@pytest.mark.parametrize(
+    ("name", "level", "sampling"),
+    [("thinker", "high", (1.0, 0.95, 20)), ("fast", "off", (0.0, 1.0, 1))],
+)
+def test_example_qwen4_presets(name, level, sampling):
+    catalog = ModelCatalog.from_yaml(Path(__file__).parents[2] / "examples/models.yaml")
+    config = catalog.resolve(ModelRef("local-chat", name)).config
+    assert isinstance(config, ChatModelConfig)
+    body = build_request_body(
+        config, Context(messages=[UserMessage("go")]), RequestOptions()
+    )
+    assert body["chat_template_kwargs"] == {"reasoning_effort": level}
+    assert "reasoning_effort" not in body
+    assert (body["temperature"], body["top_p"], body["top_k"]) == sampling
+
+
+async def test_qwen4_effort_wire_format_and_sampling():
+    catalog = ModelCatalog.from_yaml(Path(__file__).parents[2] / "examples/models.yaml")
+    entry = catalog.resolve(ModelRef("local-chat", "thinker"))
+    recorder = RequestRecorder()
+    provider = make_provider(recorder.handler_for([ok_handler(OK_BODY)]))
+    try:
+        for level in ("low", "xhigh", "off", None):
+            events = await collect(
+                ADAPTER,
+                provider,
+                entry,
+                Context(messages=[UserMessage("go")]),
+                RequestOptions(reasoning=level),
+            )
+            assert isinstance(events[-1], StreamDone)
+            body = recorder.bodies[-1]
+            assert body["chat_template_kwargs"] == {"reasoning_effort": level or "high"}
+            assert "reasoning_effort" not in body
+            assert body["temperature"] == (0.7 if level == "off" else 1.0)
+            assert body["top_p"] == (0.8 if level == "off" else 0.95)
+            assert body["top_k"] == 20
+            assert body["min_p"] == 0
+            assert body["presence_penalty"] == (1.5 if level == "off" else 0)
+            assert body["repetition_penalty"] == 1
+    finally:
+        await provider.close()
 
 
 @pytest.mark.parametrize(
