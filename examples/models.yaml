@@ -29,6 +29,7 @@ providers:
         model: Qwen4-35B-A3B-NVFP4
         api: openai-completions
         profile: qwen4-reasoning-effort
+        context_window: 524288
         reasoning:
           supported: ["off", "low", "high", "xhigh"]
           default: "off"

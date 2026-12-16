@@ -597,7 +597,12 @@ async def test_cli_prompt_and_tool_definition_snapshots(tmp_path):
     }
     for key, tools in assemblies.items():
         prompt = build_system_prompt(
-            tools, preset=preset_names[key], workspace=tmp_path
+            tools,
+            preset=preset_names[key],
+            workspace=tmp_path,
+            model_name="faux-chat-1",
+            provider_id="faux",
+            model_id="chat",
         )
         expected = prompts[key].replace("__WORKSPACE__", str(tmp_path))
         assert prompt == expected, key
@@ -1482,12 +1487,22 @@ async def test_render_flags_do_not_change_model_requests_or_tool_execution(tmp_p
     ):
         assert normalized(plain["context"]) == normalized(detailed["context"])
 
-    prompts = _snapshot("cli_prompts.json")
     definitions = _snapshot("tool_definitions.json")
     first = plain_provider.calls[0]["context"]
-    assert first.system == prompts["readonly_without_grep"].replace(
-        "__WORKSPACE__", str(tmp_path)
+    expected_system = build_system_prompt(
+        [
+            tool
+            for tool in cli_module.build_preset_tools(
+                "readonly", tmp_path, find_rg=lambda: None
+            )[0]
+        ],
+        preset="readonly",
+        workspace=tmp_path,
+        model_name="faux-chat-1",
+        provider_id="faux",
+        model_id="chat",
     )
+    assert first.system == expected_system
     tool = first.tools[0]
     assert {
         "name": tool.name,
