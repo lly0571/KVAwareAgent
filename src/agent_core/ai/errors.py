@@ -21,6 +21,7 @@ __all__ = [
     "AuthenticationError",
     "CapabilityError",
     "ConfigError",
+    "ContextOverflowError",
     "NotFoundError",
     "ProtocolError",
     "RateLimitError",
@@ -76,6 +77,16 @@ class AIError(Exception):
 
 class ConfigError(AIError):
     """Invalid or missing configuration, raised before any request is sent."""
+
+
+class ContextOverflowError(AIError):
+    """The backend explicitly refused the input because it exceeds the window.
+
+    This error is never retried automatically and callers must not treat a
+    generic HTTP 400, output truncation or KV quota failure as this signal.
+    """
+
+    default_retryable = False
 
 
 class CapabilityError(ConfigError):

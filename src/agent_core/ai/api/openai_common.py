@@ -14,12 +14,14 @@ from agent_core.ai.errors import (
     AIError,
     APIConnectionError,
     APITimeoutError,
+    ContextOverflowError,
     ProtocolError,
     ServiceRefusalError,
 )
 from agent_core.ai.transport.http import (
     error_for_status,
     extract_error_message,
+    is_context_overflow_message,
     parse_retry_after,
 )
 
@@ -56,6 +58,33 @@ def _stream_error_status(body: object) -> int | None:
     return None
 
 
+def _body_error_code(body: Any) -> str | None:
+    """Extract an error code from a mapping-shaped error body."""
+    if not isinstance(body, Mapping):
+        return None
+    nested = body.get("error")
+    if isinstance(nested, Mapping):
+        code = nested.get("code")
+        if isinstance(code, str):
+            return code
+        return None
+    code = body.get("code")
+    return code if isinstance(code, str) else None
+
+
+def _overflow_from_body(body: Any, status: int | None) -> ContextOverflowError | None:
+    """Build a context-overflow error only for explicit service signals."""
+    code = _body_error_code(body)
+    message = extract_error_message(body) if body is not None else ""
+    if code is not None and "context_length_exceeded" in code.casefold():
+        return ContextOverflowError(
+            message or "context_length_exceeded", status_code=status
+        )
+    if status in (None, 400, 413, 422) and is_context_overflow_message(message):
+        return ContextOverflowError(message, status_code=status)
+    return None
+
+
 def map_openai_error(exc: openai.APIError) -> AIError:
     """Map an exception raised by the OpenAI SDK to an ``AIError``.
 
@@ -77,6 +106,11 @@ def map_openai_error(exc: openai.APIError) -> AIError:
     if isinstance(exc, openai.APIStatusError):
         body: Any = getattr(exc, "body", None)
         message = extract_error_message(body) if body is not None else str(exc)
+        overflow = _overflow_from_body(body, exc.status_code)
+        if overflow is not None:
+            overflow.request_id = request_id
+            overflow.cause = exc
+            return overflow
         retry_after = None
         response = getattr(exc, "response", None)
         if response is not None:
@@ -96,6 +130,11 @@ def map_openai_error(exc: openai.APIError) -> AIError:
         return ProtocolError(str(exc), request_id=request_id, cause=exc)
     # An error event inside a successful SSE response raises plain APIError.
     status = _stream_error_status(exc.body)
+    overflow = _overflow_from_body(exc.body, status)
+    if overflow is not None:
+        overflow.request_id = request_id
+        overflow.cause = exc
+        return overflow
     if status is not None:
         return error_for_status(status, str(exc), request_id=request_id, cause=exc)
     return ServiceRefusalError(str(exc), request_id=request_id, cause=exc)

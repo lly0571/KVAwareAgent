@@ -25,6 +25,7 @@ from agent_core.ai.errors import (
     APIStatusError,
     APITimeoutError,
     AuthenticationError,
+    ContextOverflowError,
     NotFoundError,
     ProtocolError,
     RateLimitError,
@@ -38,6 +39,7 @@ __all__ = [
     "HttpTransport",
     "error_for_exception",
     "error_for_status",
+    "is_context_overflow_message",
     "extract_error_message",
     "parse_retry_after",
 ]
@@ -72,6 +74,33 @@ def parse_retry_after(value: str | None) -> float | None:
     return max(0.0, parsed.timestamp() - time.time())
 
 
+def is_context_overflow_message(message: str) -> bool:
+    """Return whether ``message`` is an explicit context-window rejection.
+
+    Only recognizable service signals are accepted. Generic request errors,
+    output-length truncation and KV quota failures intentionally do not
+    match.
+
+    Args:
+        message: Human-readable backend error text or error code.
+
+    Returns:
+        ``True`` for explicit context length / prompt-too-long signals.
+    """
+    text = message.casefold()
+    if "context_length_exceeded" in text:
+        return True
+    if "maximum context length" in text:
+        return True
+    if "context length" in text and ("exceed" in text or "too long" in text):
+        return True
+    if "prompt is too long" in text or "input is too long" in text:
+        return True
+    if "input length" in text and ("exceed" in text or "maximum" in text):
+        return True
+    return False
+
+
 def error_for_status(
     status: int,
     message: str,
@@ -102,6 +131,9 @@ def error_for_status(
         "retry_after": retry_after,
         "cause": cause,
     }
+    if status in (400, 413, 422) and is_context_overflow_message(message):
+        common["retryable"] = False
+        return ContextOverflowError(message, **common)
     if status in (401, 403):
         return AuthenticationError(message, **common)
     if status == 404:

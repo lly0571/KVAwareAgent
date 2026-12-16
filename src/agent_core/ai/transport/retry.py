@@ -19,7 +19,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TypeVar
 
-from agent_core.ai.errors import AIError
+from agent_core.ai.errors import AIError, ContextOverflowError
 from agent_core.ai.types import RetryPolicy
 
 __all__ = ["DEFAULT_RETRY_POLICY", "RetryExecutor"]
@@ -76,9 +76,11 @@ class RetryExecutor:
     def is_retryable(self, error: AIError) -> bool:
         """Whether the policy allows retrying after ``error``.
 
-        HTTP statuses are judged against ``policy.retryable_status``; other
-        errors use their own ``retryable`` flag.
+        Context overflow requires a different input. Other HTTP errors
+        follow the configured statuses, then non-HTTP errors use their flag.
         """
+        if isinstance(error, ContextOverflowError):
+            return False
         if error.status_code is not None:
             return error.status_code in self.policy.retryable_status
         return error.retryable

@@ -200,6 +200,8 @@ OpenAI Chat 以已知的 `finish_reason` 确认结束。仅收到 `[DONE]` 而�
 
 OpenAI SDK 的自动重试已关闭。AI Layer 默认最多额外尝试两次，按连接错误、超时和 `RetryPolicy.retryable_status` 判断是否重试。**一旦交付有效输出，自动重放可能重复显示正文或混入另一组工具参数**，此时直接以 `StreamError` 结束。上层接管重试时使用 `stream_once()`。
 
+明确的 `ContextOverflowError` 始终跳过自动重试，即使 HTTP 状态码在 `retryable_status` 内。Agent Core 负责缩短输入后决定是否恢复。
+
 `RequestOptions.timeout` 以秒为单位，缺省采用 Provider 配置。Chat、Rerank 和 Decision 的请求与退避共享总预算，Embedding 各批次按同一截止时间计算剩余预算。配置错误可在建流前直接抛出，流内超时则通过 `StreamError.error` 报告 `APITimeoutError`。
 
 ### 模型默认值与单次覆盖分开
