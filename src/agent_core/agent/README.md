@@ -10,7 +10,8 @@
 |---|---|
 | [`types.py`](types.py) | `AgentPhase`、`ContinueReason`、`RunStopReason`、`AgentTool`、`AgentLoopResult` 与 `StreamFn` |
 | [`events.py`](events.py) | 只用于观察的通知：阶段变化、正文与推理增量、工具开始/结束和运行结束 |
-| [`loop.py`](loop.py) | 公开入口 `agent_loop`，内部提取流消费 `_consume_stream`、安全分组 `_group_tool_calls` 与工具批次执行 `_execute_tool_calls` |
+| [`loop.py`](loop.py) | 公开入口 `agent_loop`，内部提取流消费 `_consume_stream`、安全分组 `_group_tool_calls` 与工具批次执行 `_execute_tool_calls`；接入 `transform_context` 与一次零输出超窗恢复 |
+| [`context/`](context/) | `ContextBudget`、`TokenEstimator`、Compact 与检查点、`ContextManager` 和 `PreparedContext` 策略接口；不依赖应用、数据库或 UI |
 | [`__init__.py`](__init__.py) | 公共类型与入口导出 |
 
 ## 使用方式
@@ -102,6 +103,36 @@ if __name__ == "__main__":
 
 工具执行前推理流已经关闭，因此工具等待期间不占用主请求租约。默认最多 15 轮；`max_turns` 计逻辑模型调用次数，AI Layer 内部重试仍属于同一轮。`max_tool_concurrency` 默认 4，只限制单个安全组内的并发数；未声明 `concurrency_safe` 的工具（默认 `False`）始终独占执行，行为与串行路径一致。
 
+## 上下文管理
+
+`agent_loop(..., transform_context=context_manager.prepare)` 在每次 `PREPARING_CONTEXT` 传入隔离的 `Context` 快照、逻辑轮次 `turn` 和 `continue_reason`，等待返回 `PreparedContext`。循环保留自己的系统文本和工具定义快照，重新执行 `validate_history()` 后再发送；策略不能修改原历史。未传入时保持完整历史路径。
+
+- `ContextPrepared` 每轮发出，包含轮次、原因、上下文版本、前缀摘要、估算输入和输出预留；`ContextCompacted` 只在提交新检查点时发出，包含压缩前后估算量、保留前缀估计、摘要耗时与用量，不含摘要正文。
+- `ContextManager` 首次按字节估算；匹配当前投影的最近 `usage.input_tokens` 会成为锚点，下一轮只加新增消息，推理回放遵循 Profile 的 `replay_thinking`。摘要、前缀、模型模板或历史改写会使旧锚点/检查点失效。
+- [压缩切点与滚动摘要](../../../docs/modules/03-context.md)按完整单元从后往前累计，主请求放得下时保留跨过近期目标的整个单元。通常只调用一次摘要模型，放不下时按时间顺序分段更新。每段保留完整工具批次，全部成功后一次提交，事件汇总各段用量和总耗时。
+- 超窗时预检主动 Compact。服务明确返回 `ContextOverflowError` 且当前 Turn 尚未输出任何有效正文、推理或工具调用增量时，以 `CONTEXT_RECOVERY` 回到同一逻辑轮次准备阶段，强制再次压缩；每个 Turn 至多恢复一次。已有有效输出、第二次超窗、摘要失败、无压缩收益或仍超预算都返回明确错误。摘要与恢复不增加 `max_turns`，首次请求前的准备失败不增加已执行轮数。
+- `--show-context` 只输出前缀摘要和估算数字；默认仅在压缩时输出一行简要提示，stdout 始终只有回答正文。
+
+示例：
+
+```python
+manager = ContextManager(
+    budget=ContextBudget.create(context_window=32_768),
+    stream_fn=client.bind(ref),
+    summarize_template=load_template("summarize.md"),
+    update_summary_template=load_template("update_summary.md"),
+    namespace=snapshot.namespace,
+    prefix_hash=snapshot.prefix_hash,
+)
+result = await agent_loop(
+    messages,
+    stream_fn=client.bind(ref),
+    tools=tools,
+    system=snapshot.system_text,
+    transform_context=manager.prepare,
+)
+```
+
 ## 关键取舍
 
 - **安全分组与独占隔离**：`AgentTool.concurrency_safe` 默认 `False`，未声明即独占。连续安全调用按原顺序分组，组内用信号量限制并发，`ToolStart`/`ToolEnd` 随实际开始和结束发出，允许乱序完成；结果按原索引回填，单项失败不丢失其他结果。独占调用等待前组结束并阻止后组提前启动。工具超时和权限钩子留给后续步骤。
@@ -113,4 +144,6 @@ if __name__ == "__main__":
 
 ```bash
 uv run pytest -q tests/agent/test_loop.py tests/agent/test_parallel.py
+uv run pytest -q tests/agent/test_context.py tests/agent/test_context_cli.py
+uv run pytest -q tests/agent/test_prompts.py
 ```

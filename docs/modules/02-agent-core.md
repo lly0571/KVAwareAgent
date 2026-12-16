@@ -4,7 +4,7 @@
 
 **设计决策**　用一个有轮次上限的异步循环驱动 Agent。代码顺序决定下一步，`AgentPhase` 供调用方观察当前工作，每个工具调用独立记录执行状态。应用在完整 Turn 边界提交历史。这样可以在一个函数里读完正常路径，也能说明断流、取消和进程崩溃各自会留下什么。
 
-**实施范围**　[Agent Core 循环](../../src/agent_core/agent/README.md) 已通过 47 项离线测试：[循环](../../tests/agent/test_loop.py) 36 项与[并行调度](../../tests/agent/test_parallel.py) 11 项，涵盖流式回答、串行与安全分组并行的工具回填、轮次上限、截断、断流、取消与单次收尾。模型请求、工具参数和观察者快照相互隔离；[`read`/`grep` 与示例 CLI](04-tools.md) 已用本地 Chat 验收。上下文管理、SQLite 持久化与 KV 预算策略属于目标设计。
+**实施范围**　[Agent Core 循环](../../src/agent_core/agent/README.md) 已覆盖流式回答、串行与安全分组并行的工具回填、轮次上限、截断、断流、取消与单次收尾。模型请求、工具参数和观察者快照相互隔离；[`read`/`grep` 与示例 CLI](04-tools.md) 已用本地 Chat 验收。**上下文管理已实现**：`transform_context` 接入、Prompt 快照与静态前缀、估算与窗口预算、Compact 检查点、一次零输出超窗恢复及 `ContextPrepared` / `ContextCompacted` 事件见 [上下文设计](03-context.md) 与 [Phase 2.8 验收](../acceptance/phase2-prompt-context.md)。SQLite 持久化与 KV 预算策略仍属于目标设计。
 
 ## 从一次调用看循环
 
@@ -122,7 +122,7 @@ flowchart TD
 | `KV_PRESSURE` | 后续调度实验中，当前节点的可用预算不足，等待与压缩有不同代价 | 由应用评估是否值得压缩，更新预算后重新准入 |
 | `MANUAL` | 用户明确要求整理历史 | 在完整轮次边界执行 |
 
-超窗恢复是计划内能力。当前 [AI 错误类型](../../src/agent_core/ai/errors.py) 尚未专门区分上下文超限，实施时由适配器识别明确的服务信号。不能将任意 HTTP 400、输出截断或暂时缺少 KV 配额当作上下文超窗。
+超窗恢复已接入：AI Layer 的 `ContextOverflowError` 在 HTTP 与 SSE 错误路径只识别明确的上下文长度错误（如 `context_length_exceeded`、vLLM 的 `prompt is too long` / `maximum context length`），不可自动重试。通用 HTTP 400、输出截断或暂时缺少 KV 配额仍走原路径。
 
 **恢复上限**　每个 Turn 至多恢复一次。压缩必须保留静态前缀和完整的工具请求与结果，原始历史继续保存。仅在输入确实缩短且重新估算可容纳时重发。摘要失败保留旧历史，仍超窗则终止。摘要调用独立申请资源，计入耗时和成本，禁止递归压缩。
 

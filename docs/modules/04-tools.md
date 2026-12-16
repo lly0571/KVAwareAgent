@@ -4,6 +4,8 @@
 
 两套预设使用同一个工具接口。Research 负责检索和核对证据，Coding 保留 Pi 的文件和命令工具。每个会话只暴露预设允许的集合。MCP 客户端在此接入外部工具，对外导出 Agent 见 [08](08-interfaces.md)。
 
+**Skills 与 MCP 实施状态（2026-12-16）**　[Skills 发现与解析](../../src/kvagent/tools/skills/discovery.py)扫描 `<workspace>/.agents/skills/` 与 `~/.agents/skills/`，按 [Agent Skills 规范](https://agentskills.io/specification)校验 frontmatter，项目级同名技能优先，越界链接与损坏元数据警告后跳过；[`read_skill`](../../src/kvagent/tools/skills/read_skill.py) 是全部技能共用的唯一加载工具，复用 [`_file_pages`](../../src/kvagent/tools/_file_pages.py) 的分页与 50 KiB 上限。MCP 位于 [`src/kvagent/tools/mcp/`](../../src/kvagent/tools/mcp)：`config.py` 用 Pydantic 解析显式 YAML 配置（凭证为 SecretStr，`${VAR}` 仅在创建客户端时展开），`client.py` 通过官方 SDK 连接 Streamable HTTP、分页发现工具并按白名单适配为 `mcp__<server>__<tool>`，超时、协议错误与断线提示重跑且不自动重放。SDK 仅在配置 MCP 时导入，默认环境可独立运行内置工具与 Skills。离线验收见 [Phase 3 记录](../acceptance/phase3-skills-mcp.md)。
+
 ## 实现顺序
 
 [agent_loop](../../src/agent_core/agent/loop.py) 已支持串行回填与 `concurrency_safe` 安全分组并行。下表 1–4 项已落地：Coding 工具位于 [`src/kvagent/tools/coding/`](../../src/kvagent/tools/coding)，Research 位于 [`src/kvagent/tools/research/`](../../src/kvagent/tools/research)，示例 CLI 位于 [`examples/minimal_agent.py`](../../examples/minimal_agent.py)；`src/kvagent` 已加入 [wheel 包清单](../../pyproject.toml)，Core 仍可独立使用。离线与本地模型结果见 [Phase 2 基础工具验收记录](../acceptance/phase2-basic-tools.md)。
@@ -97,7 +99,13 @@ Tavily 的 `web_search` 和 `web_fetch` 共用错误分类。Provider 先按 HTT
 
 对照 Pi 快照，`read` 与 `bash` 的文本截断初值为 2,000 行或 50 KiB，任一先到即截断。默认 Coding 四件套为 `read / bash / edit / write`。图像读取按模型支持情况另测。启用 Shell 需使用受信或隔离的工作区，文件工具的路径校验无法约束任意 Shell 命令。
 
-## MCP 客户端池
+## MCP 客户端与连接隔离
+
+当前 [`open_mcp_tools`](../../src/kvagent/tools/mcp/client.py) 为每个服务单独启动任务，在同一任务内建立和关闭 SDK 会话。运行中断线只影响该服务，Core 按原调用 ID 回填失败结果并提示远端执行结果未知，继续处理其他工具。客户端不会自动重放调用。外部取消工具或整个运行时仍传播取消信号。
+
+同一次运行按服务名排序，所有服务共用一个工具注册名集合。例如 `my.server` 和 `my_server` 都提供 `search` 时，第二个同名项追加稳定的摘要后缀，若仍冲突再加序号。注册名最多 64 个字符，调用始终使用各自的原始远端工具名和会话。
+
+### 后续的 Daemon 客户端池
 
 Daemon 按服务器配置、身份和工作区隔离连接。仅无会话私有状态且隔离范围相同的连接可复用。首次连接发现工具，按白名单过滤并处理名称冲突，再生成会话快照。外部工具走相同的参数验证、输出限制、取消和事件链路。
 
