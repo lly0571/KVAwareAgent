@@ -1,0 +1,20 @@
+# Example MCP configuration for the minimal agent example.
+#
+# Pass it explicitly: python examples/minimal_agent.py --mcp-config examples/mcp.yaml ...
+# Nothing is connected unless this file is provided. Requires the optional
+# integrations extra: uv sync --locked --extra integrations
+#
+# `tools` is required and filters remote tools by their original names.
+# Use ["*"] to approve every tool the server reports. Preset restrictions
+# (readonly) only constrain built-in tools; remote tools may have write
+# access. Header values may reference environment variables as ${VAR};
+# they are expanded when the client is created and never printed.
+mcpServers:
+  search:
+    url: https://search.example.com/mcp
+    headers:
+      Authorization: "Bearer ${SEARCH_API_KEY}"
+    tools: [search, fetch]
+  docs:
+    url: http://localhost:8001/mcp
+    tools: ["*"]

@@ -31,7 +31,7 @@ runtime = [
     "prometheus-client>=0.21,<1",
 ]
 integrations = [
-    "mcp>=1.12,<2",
+    "mcp>=2.3,<3",
     "agent-client-protocol>=0.6,<1",
 ]
 
