@@ -1,0 +1,411 @@
+"""Per-session context manager: preflight, checkpoints and usage anchors.
+
+One manager belongs to one append-only conversation history. It projects the
+committed messages for each logical turn, compacts when the estimated input
+plus reserved output exceeds the window (or when the loop forces one recovery
+attempt), and keeps an optional usage anchor from the last matching request.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+
+from agent_core.agent.context.compaction import (
+    compact,
+    current_request_index,
+    project_messages,
+)
+from agent_core.agent.context.estimation import HeuristicTokenEstimator, TokenEstimator
+from agent_core.agent.context.types import (
+    CompactionRecord,
+    ContextBudget,
+    ContextBudgetError,
+    ContextCheckpoint,
+    PreparedContext,
+)
+from agent_core.agent.types import ContinueReason, StreamFn
+from agent_core.ai.errors import ConfigError
+from agent_core.ai.types import (
+    AssistantMessage,
+    Context,
+    Message,
+    ToolDefinition,
+    Usage,
+)
+from agent_core.ai.utils.serialize import (
+    canonical_json,
+    context_digest,
+    serialize_message,
+)
+
+__all__ = ["ContextManager"]
+
+
+def _serialize_messages(messages: Sequence[Message]) -> tuple[str, ...]:
+    return tuple(canonical_json(serialize_message(message)) for message in messages)
+
+
+@dataclass(frozen=True)
+class _Anchor:
+    """Usage anchor from the response to one exact prepared projection."""
+
+    prefix_hash: str
+    checkpoint_key: tuple[int, int, str] | None
+    projection: tuple[str, ...]
+    input_tokens: int
+
+
+@dataclass(frozen=True)
+class _Feedback:
+    """Response receiver bound to one prepared projection."""
+
+    manager: ContextManager
+    prefix_hash: str
+    checkpoint_key: tuple[int, int, str] | None
+    projection: tuple[str, ...]
+
+    def record_response(self, message: AssistantMessage | None) -> None:
+        self.manager._record_response(self, message)
+
+
+class ContextManager:
+    """Manage prompt projection, compaction and estimates for one session.
+
+    Args:
+        budget: Resolved context window budget.
+        stream_fn: Injected chat stream used for summary requests. The same
+            bound model path as the main request should be passed so model
+            configuration defaults apply.
+        summarize_template: First-summary template text.
+        update_summary_template: Template that merges a previous summary.
+        estimator: Replaceable token estimator; defaults to the byte-based
+            heuristic estimator.
+        replay_thinking: Whether assistant reasoning is replayed on history
+            turns, taken from the active compat profile.
+        namespace: Prompt namespace mixed into static prefix digests.
+        prefix_hash: Explicit static prefix hash, for example from
+            ``PromptSnapshot.prefix_hash``. When omitted it is computed from
+            the system text, tool definitions and ``namespace``.
+    """
+
+    def __init__(
+        self,
+        *,
+        budget: ContextBudget,
+        stream_fn: StreamFn,
+        summarize_template: str,
+        update_summary_template: str,
+        estimator: TokenEstimator | None = None,
+        replay_thinking: bool = False,
+        namespace: str | None = None,
+        prefix_hash: str | None = None,
+    ) -> None:
+        if not summarize_template.strip() or not update_summary_template.strip():
+            raise ValueError("summary templates must be non-empty")
+        self.budget = budget
+        self._stream_fn = stream_fn
+        self._summarize_template = summarize_template
+        self._update_summary_template = update_summary_template
+        self.estimator: TokenEstimator = estimator or HeuristicTokenEstimator()
+        self.replay_thinking = replay_thinking
+        self.namespace = namespace
+        self._explicit_prefix_hash = prefix_hash
+        self._checkpoint: ContextCheckpoint | None = None
+        self._anchor: _Anchor | None = None
+        self._last_history: tuple[str, ...] | None = None
+        self._last_static_digest: str | None = None
+        self._last_prefix_hash: str | None = None
+        self._prepared_key: (
+            tuple[str, tuple[int, int, str] | None, tuple[str, ...]] | None
+        ) = None
+
+    @property
+    def checkpoint(self) -> ContextCheckpoint | None:
+        """Currently committed checkpoint, if any."""
+        return self._checkpoint
+
+    @property
+    def anchor(self) -> Usage | None:
+        """Diagnostic view of the active usage anchor, if any."""
+        if self._anchor is None:
+            return None
+        return Usage(input_tokens=self._anchor.input_tokens)
+
+    def _checkpoint_key(
+        self, checkpoint: ContextCheckpoint | None
+    ) -> tuple[int, int, str] | None:
+        if checkpoint is None:
+            return None
+        return (checkpoint.version, checkpoint.covered_until, checkpoint.prefix_hash)
+
+    def _prefix_hash_for(self, context: Context) -> tuple[str, str]:
+        """Return ``(static_digest, public_prefix_hash)`` for this context."""
+        static = Context(messages=[], system=context.system, tools=list(context.tools))
+        static_digest = context_digest(static, namespace=self.namespace)
+        if self._explicit_prefix_hash is not None:
+            return static_digest, self._explicit_prefix_hash
+        return static_digest, static_digest
+
+    def _reset_checkpoint(self) -> None:
+        self._checkpoint = None
+        self._anchor = None
+
+    def _static_tokens(
+        self, system: str | None, tools: Sequence[ToolDefinition]
+    ) -> int:
+        return self.estimator.estimate_context(
+            Context(messages=[], system=system, tools=list(tools)),
+            replay_thinking=self.replay_thinking,
+        )
+
+    def _invalidate_for_position(self, context: Context) -> tuple[str, tuple[str, ...]]:
+        """Drop a checkpoint or anchor when history or prefix was rewritten."""
+        history = list(context.messages)
+        serialized = _serialize_messages(history)
+        static_digest, prefix_hash = self._prefix_hash_for(context)
+        if (
+            self._explicit_prefix_hash is not None
+            and self._last_static_digest is not None
+            and self._last_static_digest != static_digest
+        ):
+            # A caller supplied the initial snapshot hash explicitly. If the
+            # static prompt is later replaced, fall back to the digest of the
+            # new system text and tools instead of reusing the stale hash.
+            prefix_hash = static_digest
+        rewritten = False
+        if self._last_history is not None:
+            previous = self._last_history
+            if (
+                len(serialized) < len(previous)
+                or serialized[: len(previous)] != previous
+            ):
+                rewritten = True
+        if (
+            self._last_static_digest is not None
+            and static_digest != self._last_static_digest
+        ):
+            rewritten = True
+        if self._last_prefix_hash is not None and prefix_hash != self._last_prefix_hash:
+            rewritten = True
+        if rewritten:
+            self._reset_checkpoint()
+        if self._checkpoint is not None and (
+            self._checkpoint.covered_until > len(history)
+            or self._checkpoint.prefix_hash != prefix_hash
+        ):
+            self._reset_checkpoint()
+        self._last_history = serialized
+        self._last_static_digest = static_digest
+        self._last_prefix_hash = prefix_hash
+        return prefix_hash, serialized
+
+    def _current_projection(
+        self, history: Sequence[Message]
+    ) -> tuple[list[Message], tuple[str, ...]]:
+        projected = project_messages(history, self._checkpoint)
+        return projected, _serialize_messages(projected)
+
+    def _estimate_projection(
+        self,
+        *,
+        context: Context,
+        projected: Sequence[Message],
+        serialized: tuple[str, ...],
+        prefix_hash: str,
+    ) -> int:
+        anchor = self._anchor
+        checkpoint_key = self._checkpoint_key(self._checkpoint)
+        if (
+            anchor is not None
+            and anchor.prefix_hash == prefix_hash
+            and anchor.checkpoint_key == checkpoint_key
+            and len(serialized) >= len(anchor.projection)
+            and serialized[: len(anchor.projection)] == anchor.projection
+        ):
+            tail = projected[len(anchor.projection) :]
+            return anchor.input_tokens + sum(
+                self.estimator.estimate_message(
+                    message, replay_thinking=self.replay_thinking
+                )
+                for message in tail
+            )
+        return self.estimator.estimate_context(
+            Context(
+                messages=list(projected),
+                system=context.system,
+                tools=list(context.tools),
+            ),
+            replay_thinking=self.replay_thinking,
+        )
+
+    def _make_prepared(
+        self,
+        *,
+        context: Context,
+        projected: Sequence[Message],
+        serialized: tuple[str, ...],
+        estimated_input_tokens: int,
+        prefix_hash: str,
+        compaction: CompactionRecord | None,
+    ) -> PreparedContext:
+        key = self._checkpoint_key(self._checkpoint)
+        feedback = _Feedback(
+            manager=self,
+            prefix_hash=prefix_hash,
+            checkpoint_key=key,
+            projection=serialized,
+        )
+        self._prepared_key = (prefix_hash, key, serialized)
+        return PreparedContext(
+            messages=projected,
+            estimated_input_tokens=estimated_input_tokens,
+            reserved_output_tokens=self.budget.reserved_output_tokens,
+            context_version=(
+                self._checkpoint.version if self._checkpoint is not None else 0
+            ),
+            prefix_hash=prefix_hash,
+            checkpoint=self._checkpoint,
+            compaction=compaction,
+            feedback=feedback,
+        )
+
+    def _record_response(
+        self, feedback: _Feedback, message: AssistantMessage | None
+    ) -> None:
+        if self._prepared_key != (
+            feedback.prefix_hash,
+            feedback.checkpoint_key,
+            feedback.projection,
+        ):
+            return
+        if message is None or message.usage is None:
+            self._anchor = None
+            return
+        input_tokens = message.usage.input_tokens
+        if input_tokens is None or input_tokens < 0:
+            self._anchor = None
+            return
+        self._anchor = _Anchor(
+            prefix_hash=feedback.prefix_hash,
+            checkpoint_key=feedback.checkpoint_key,
+            projection=feedback.projection,
+            input_tokens=input_tokens,
+        )
+
+    def _base_request_fits(
+        self, *, context: Context, history: Sequence[Message]
+    ) -> None:
+        """Reject requests whose static prefix plus current user cannot fit."""
+        user_index = current_request_index(history)
+        current_user: Message | None = (
+            history[user_index] if user_index is not None else None
+        )
+        messages = [current_user] if current_user is not None else []
+        estimate = self.estimator.estimate_context(
+            Context(
+                messages=messages,
+                system=context.system,
+                tools=list(context.tools),
+            ),
+            replay_thinking=self.replay_thinking,
+        )
+        if estimate + self.budget.reserved_output_tokens > self.budget.context_window:
+            raise ContextBudgetError(
+                "Context budget is insufficient for the static prompt and the "
+                f"current user request (need about {estimate} input tokens plus "
+                f"{self.budget.reserved_output_tokens} reserved output tokens, "
+                f"window is {self.budget.context_window})"
+            )
+
+    async def prepare(
+        self,
+        context: Context,
+        *,
+        turn: int,
+        continue_reason: ContinueReason,
+    ) -> PreparedContext:
+        """Prepare the model-visible projection for one logical turn.
+
+        Args:
+            context: Isolated snapshot with committed history, system text
+                and fixed tool definitions for this turn.
+            turn: One-based logical turn being prepared.
+            continue_reason: Why this preparation is happening. Passing
+                ``CONTEXT_RECOVERY`` forces one compaction attempt even when
+                the current estimate fits.
+
+        Returns:
+            The projected messages, estimate metadata and optional compaction
+            record. The original history is never modified.
+
+        Raises:
+            ContextBudgetError: If the static prefix and current request
+                cannot fit the window.
+            CompactionError: If forced or needed compaction cannot produce a
+                shorter valid context within budget.
+            ConfigError: If the history violates tool pairing rules.
+        """
+        del turn  # The manager's state is per history; turn labels belong to events.
+        history = list(context.messages)
+        if not isinstance(continue_reason, ContinueReason):
+            raise ConfigError(f"unknown continue reason {continue_reason!r}")
+        prefix_hash, _history_serialized = self._invalidate_for_position(context)
+        projected, serialized = self._current_projection(history)
+        estimate = self._estimate_projection(
+            context=context,
+            projected=projected,
+            serialized=serialized,
+            prefix_hash=prefix_hash,
+        )
+        force = continue_reason is ContinueReason.CONTEXT_RECOVERY
+        over_budget = (
+            estimate + self.budget.reserved_output_tokens > self.budget.context_window
+        )
+        if not force and not over_budget:
+            return self._make_prepared(
+                context=context,
+                projected=projected,
+                serialized=serialized,
+                estimated_input_tokens=estimate,
+                prefix_hash=prefix_hash,
+                compaction=None,
+            )
+
+        self._base_request_fits(context=context, history=history)
+        trigger = "context_recovery" if force else "window_pressure"
+        new_checkpoint, record = await compact(
+            history=history,
+            checkpoint=self._checkpoint,
+            budget=self.budget,
+            estimator=self.estimator,
+            system=context.system,
+            tools=list(context.tools),
+            replay_thinking=self.replay_thinking,
+            prefix_hash=prefix_hash,
+            stream_fn=self._stream_fn,
+            summarize_template=self._summarize_template,
+            update_summary_template=self._update_summary_template,
+            trigger_reason=trigger,
+        )
+        # Commit only after the summary request validated, shortened the
+        # projection and fit the window.
+        self._checkpoint = new_checkpoint
+        self._anchor = None
+        projected, serialized = self._current_projection(history)
+        tokens_after = self.estimator.estimate_context(
+            Context(
+                messages=list(projected),
+                system=context.system,
+                tools=list(context.tools),
+            ),
+            replay_thinking=self.replay_thinking,
+        )
+        return self._make_prepared(
+            context=context,
+            projected=projected,
+            serialized=serialized,
+            estimated_input_tokens=tokens_after,
+            prefix_hash=prefix_hash,
+            compaction=record,
+        )
