@@ -9,7 +9,14 @@ from typing import Any
 import pytest
 
 from agent_core.agent import (
+    AgentPhase,
+    ContextCompacted,
+    ContextPrepared,
     ContinueReason,
+    PhaseChanged,
+    RunEnd,
+    RunStopReason,
+    agent_loop,
 )
 from agent_core.agent.context import (
     SUMMARY_END,
@@ -404,6 +411,58 @@ def _rolling_history() -> list[Message]:
     ]
 
 
+async def test_rolling_summary_merges_in_order_and_accounts_once():
+    first = Usage(input_tokens=230, output_tokens=8, cache_read_tokens=0, duration_ms=2)
+    second = Usage(
+        input_tokens=260, output_tokens=9, cache_read_tokens=7, duration_ms=3
+    )
+    client, provider = make_client(
+        {
+            "chat": [
+                FauxChatScript(text="intermediate", usage=first),
+                FauxChatScript(text="final summary", usage=second),
+                FauxChatScript(text="answer"),
+            ]
+        }
+    )
+    history = _rolling_history()
+    events = []
+    async with client:
+        bound = client.bind(CHAT)
+        manager = make_manager(bound, window=400, output=50, keep=5, summary=100)
+        result = await agent_loop(
+            history,
+            stream_fn=bound,
+            transform_context=manager.prepare,
+            on_event=events.append,
+            max_turns=1,
+        )
+    assert result.stop_reason == RunStopReason.COMPLETED
+    assert result.turns == 1
+    assert history == _rolling_history()
+    one, two, main = [call["context"] for call in provider.calls]
+    for ctx in [one, two]:
+        assert ctx.tools == []
+        assert manager.estimator.estimate_context(ctx) + 100 <= 400
+    assert one.system == "SUMMARIZE TEMPLATE" and two.system == "UPDATE TEMPLATE"
+    assert "old fact" in one.messages[0].content
+    assert "middle fact" not in one.messages[0].content
+    assert "intermediate" in two.messages[0].content
+    assert "middle fact" in two.messages[0].content
+    assert "old fact" not in two.messages[0].content
+    assert main.messages[1:] == [history[-1]]
+    assert "final summary" in main.messages[0].content
+    assert "intermediate" not in str(events)
+    checkpoint = manager.checkpoint
+    assert checkpoint is not None
+    assert checkpoint.version == 1 and checkpoint.covered_until == 2
+    assert checkpoint.usage == Usage(
+        input_tokens=490, output_tokens=17, cache_read_tokens=7, duration_ms=5
+    )
+    compacted = [event for event in events if isinstance(event, ContextCompacted)]
+    assert len(compacted) == 1 and compacted[0].summary_usage == checkpoint.usage
+
+
 async def test_rolling_summary_refits_each_stage_to_the_actual_previous_summary():
     scripts = [
         FauxChatScript(
@@ -531,6 +590,41 @@ async def test_single_oversized_batch_cannot_be_split_to_fit_summary():
                 continue_reason=ContinueReason.INITIAL,
             )
     assert provider.calls == [] and manager.checkpoint is None
+
+
+async def test_rolling_recovery_handles_server_rejection_within_one_turn():
+    reject = ContextOverflowError("too long")
+    client, provider = make_client(
+        {
+            "chat": [
+                FauxChatScript(fail_before_output=reject),
+                FauxChatScript(fail_before_output=reject),
+                FauxChatScript(text="intermediate"),
+                FauxChatScript(text="merged"),
+                FauxChatScript(
+                    fail_before_output=ContextOverflowError("still too long")
+                ),
+            ]
+        }
+    )
+    async with client:
+        bound = client.bind(CHAT)
+        manager = make_manager(bound, window=4096, keep=5)
+        result = await agent_loop(
+            _rolling_history(),
+            stream_fn=bound,
+            transform_context=manager.prepare,
+            max_turns=1,
+        )
+    assert result.turns == 1 and str(result.error) == "still too long"
+    first, rejected, smaller, update, retry = [c["context"] for c in provider.calls]
+    assert first.messages == _rolling_history()
+    assert "middle fact" in rejected.messages[0].content
+    assert "middle fact" not in smaller.messages[0].content
+    assert "intermediate" in update.messages[0].content
+    assert "merged" in retry.messages[0].content
+    assert manager.checkpoint is not None
+    assert manager.checkpoint.version == 1
 
 
 async def test_partial_summary_overflow_never_replays():
@@ -941,3 +1035,410 @@ def test_prefix_or_template_change_drops_checkpoint():
         assert provider.calls[1]["context"].system == "SUMMARIZE TEMPLATE"
 
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Loop integration and overflow recovery
+# ---------------------------------------------------------------------------
+
+
+async def test_loop_compaction_keeps_history_and_executes_tools_once():
+    provider = FauxProvider(
+        scripts={
+            "chat": [
+                FauxChatScript(text="summary keeps the room fact"),
+                FauxChatScript(
+                    tool_calls=[
+                        {
+                            "id": "call-1",
+                            "name": "lookup",
+                            "arguments": {"key": "room"},
+                        }
+                    ]
+                ),
+                FauxChatScript(text="done"),
+            ]
+        },
+        sleep=_no_sleep,
+    )
+    client = AIClient(ModelCatalog.from_dict(CATALOG), providers={"faux": provider})
+    bound = client.bind(CHAT)
+    executions: list[dict[str, Any]] = []
+
+    async def run(arguments: dict[str, Any]) -> str:
+        executions.append(dict(arguments))
+        return "B-17"
+
+    from agent_core.agent import AgentTool
+
+    agent_tool = AgentTool(
+        definition=ToolDefinition(
+            name="lookup",
+            description="Lookup.",
+            parameters={
+                "type": "object",
+                "properties": {"key": {"type": "string"}},
+                "required": ["key"],
+            },
+        ),
+        execute=run,
+    )
+    manager = make_manager(bound)
+    history = long_history()
+    original = copy.deepcopy(history)
+    events: list[Any] = []
+    result = await agent_loop(
+        history,
+        stream_fn=bound,
+        tools=[agent_tool],
+        system="sys",
+        transform_context=manager.prepare,
+        on_event=events.append,
+        max_turns=4,
+    )
+    assert result.stop_reason is RunStopReason.COMPLETED
+    assert result.turns == 2
+    assert result.error is None
+    assert executions == [{"key": "room"}]
+    assert history == original
+    assert all(
+        not isinstance(message, UserMessage) or message.content != SUMMARY_START
+        for message in result.new_messages
+    )
+    assert [type(message).__name__ for message in result.new_messages] == [
+        "AssistantMessage",
+        "ToolResultMessage",
+        "AssistantMessage",
+    ]
+    validate_history(list(result.new_messages))
+    assert len(provider.calls) == 3
+    summary_call, first_main, second_main = provider.calls
+    assert summary_call["context"].tools == []
+    assert summary_call["options"].max_output_tokens == 100
+    assert [t.name for t in first_main["context"].tools] == ["lookup"]
+    assert second_main["context"].system == "sys"
+    assert any(isinstance(event, ContextCompacted) for event in events)
+    assert [type(e).__name__ for e in events].count("ContextPrepared") == 2
+    prepared_events = [e for e in events if isinstance(e, ContextPrepared)]
+    assert prepared_events[0].turn == 1 and prepared_events[0].context_version == 1
+    compacted = next(e for e in events if isinstance(e, ContextCompacted))
+    assert compacted.turn == 1
+    assert compacted.summary_duration_ms is not None
+    assert compacted.summary_usage is not None
+    assert compacted.summary_usage.input_tokens == 10
+    assert compacted.summary_usage.output_tokens == 7
+    assert compacted.summary_usage.duration_ms is not None
+    assert "summary keeps the room fact" not in str(
+        [e for e in events if isinstance(e, ContextCompacted)]
+    )
+    assert len([e for e in events if isinstance(e, RunEnd)]) == 1
+    # First main request already contains only the summary projection.
+    assert first_main["context"].messages[0].content.startswith(SUMMARY_START)
+
+
+async def test_overflow_with_zero_output_recovers_once_on_same_turn():
+    provider = FauxProvider(
+        scripts={
+            "chat": [
+                FauxChatScript(
+                    text="not delivered",
+                    fail_before_output=ContextOverflowError("prompt is too long"),
+                ),
+                FauxChatScript(text="summary"),
+                FauxChatScript(text="final"),
+            ]
+        },
+        sleep=_no_sleep,
+    )
+    client = AIClient(ModelCatalog.from_dict(CATALOG), providers={"faux": provider})
+    bound = client.bind(CHAT)
+    manager = make_manager(bound, window=100000, output=100, keep=50000, summary=100)
+    events: list[Any] = []
+    history = long_history()
+    result = await agent_loop(
+        history,
+        stream_fn=bound,
+        system="sys",
+        transform_context=manager.prepare,
+        on_event=events.append,
+        max_turns=2,
+    )
+    assert result.stop_reason is RunStopReason.COMPLETED
+    assert result.turns == 1
+    assert result.error is None
+    assert result.final_message is not None and result.final_message.content == "final"
+    assert len(provider.calls) == 3
+    assert provider.calls[0]["context"].messages[0].content != SUMMARY_START
+    assert provider.calls[1]["context"].system == "SUMMARIZE TEMPLATE"
+    assert provider.calls[2]["context"].messages[0].content.startswith(SUMMARY_START)
+    phases = [e for e in events if isinstance(e, PhaseChanged)]
+    preparing = [e for e in phases if e.phase is AgentPhase.PREPARING_CONTEXT]
+    assert [e.continue_reason for e in preparing] == [
+        ContinueReason.INITIAL,
+        ContinueReason.CONTEXT_RECOVERY,
+    ]
+    assert [type(e).__name__ for e in events].count("ContextCompacted") == 1
+    prepared = [e for e in events if isinstance(e, ContextPrepared)]
+    assert [e.continue_reason for e in prepared] == [
+        ContinueReason.INITIAL,
+        ContinueReason.CONTEXT_RECOVERY,
+    ]
+    assert prepared[0].turn == prepared[1].turn == 1
+    assert events.index(
+        next(e for e in events if isinstance(e, ContextCompacted))
+    ) < events.index(prepared[1])
+    assert len([e for e in events if isinstance(e, RunEnd)]) == 1
+    assert history == long_history()
+
+
+async def test_overflow_compacts_only_tool_batch_even_below_recent_target():
+    client, provider = make_client(
+        {
+            "chat": [
+                FauxChatScript(fail_before_output=ContextOverflowError("too long")),
+                FauxChatScript(text="Room B-17"),
+                FauxChatScript(text="B-17"),
+            ]
+        }
+    )
+    question = UserMessage("Which room?")
+    history = [
+        question,
+        tool_call_message("a", "b"),
+        ToolResultMessage("a", "lookup", "Room B-17 " + "x" * 300),
+        ToolResultMessage("b", "lookup", "verified"),
+    ]
+    async with client:
+        bound = client.bind(CHAT)
+        manager = make_manager(bound, window=4096, keep=1792)
+        result = await agent_loop(
+            history,
+            stream_fn=bound,
+            transform_context=manager.prepare,
+            max_turns=1,
+        )
+    assert result.stop_reason is RunStopReason.COMPLETED
+    assert result.turns == 1
+    first, summary, retry = [call["context"] for call in provider.calls]
+    assert first.messages == history
+    payload = summary.messages[0].content
+    assert "Room B-17" in payload and "verified" in payload
+    for call_id in ("a", "b"):
+        assert f"tool_call id={call_id}" in payload
+        assert f"tool_result id={call_id}" in payload
+    assert retry.messages[0].content.startswith(SUMMARY_START)
+    assert retry.messages[1:] == [question]
+    assert manager.checkpoint is not None
+    assert manager.checkpoint.covered_until == len(history)
+
+
+async def test_overflow_with_only_current_question_skips_summary():
+    client, provider = make_client({"chat": [FauxChatScript(text="unused")]})
+    async with client:
+        manager = make_manager(client.bind(CHAT))
+        with pytest.raises(CompactionError, match="No complete message unit"):
+            await manager.prepare(
+                Context(messages=[UserMessage("only question")]),
+                turn=1,
+                continue_reason=ContinueReason.CONTEXT_RECOVERY,
+            )
+    assert not provider.calls
+    assert manager.checkpoint is None
+
+
+async def test_overflow_after_effective_output_is_not_replayed():
+    provider = FauxProvider(
+        scripts={
+            "chat": [
+                FauxChatScript(
+                    text="partial answer",
+                    fail_after_output=ContextOverflowError("stream overflow"),
+                ),
+                FauxChatScript(text="never"),
+            ]
+        },
+        sleep=_no_sleep,
+    )
+    client = AIClient(ModelCatalog.from_dict(CATALOG), providers={"faux": provider})
+    bound = client.bind(CHAT)
+    manager = make_manager(bound, window=100000, output=100, keep=50000, summary=100)
+    result = await agent_loop(
+        long_history(),
+        stream_fn=bound,
+        system="sys",
+        transform_context=manager.prepare,
+        max_turns=2,
+    )
+    assert result.stop_reason is RunStopReason.ERROR
+    assert isinstance(result.error, ContextOverflowError)
+    assert result.turns == 1
+    assert result.final_message is not None
+    assert result.final_message.content == "partial answer"
+    assert len(provider.calls) == 1
+    assert manager.checkpoint is None
+
+
+async def test_second_overflow_on_same_turn_stops_without_third_request():
+    provider = FauxProvider(
+        scripts={
+            "chat": [
+                FauxChatScript(
+                    fail_before_output=ContextOverflowError("prompt is too long")
+                ),
+                FauxChatScript(text="summary"),
+                FauxChatScript(
+                    fail_before_output=ContextOverflowError("still too long")
+                ),
+                FauxChatScript(text="never"),
+            ]
+        },
+        sleep=_no_sleep,
+    )
+    client = AIClient(ModelCatalog.from_dict(CATALOG), providers={"faux": provider})
+    bound = client.bind(CHAT)
+    manager = make_manager(bound, window=100000, output=100, keep=50000, summary=100)
+    result = await agent_loop(
+        long_history(),
+        stream_fn=bound,
+        system="sys",
+        transform_context=manager.prepare,
+        max_turns=2,
+    )
+    assert result.stop_reason is RunStopReason.ERROR
+    assert isinstance(result.error, ContextOverflowError)
+    assert result.turns == 1
+    assert len(provider.calls) == 3
+    assert str(result.error) == "still too long"
+
+
+async def test_overflow_with_identity_transform_stops_without_replaying():
+    original = ContextOverflowError("too long")
+    client, provider = make_client(
+        {
+            "chat": [
+                FauxChatScript(fail_before_output=original),
+                FauxChatScript(text="unused"),
+            ]
+        }
+    )
+
+    async def unchanged(context, **kwargs):
+        return PreparedContext(messages=context.messages)
+
+    async with client:
+        result = await agent_loop(
+            [UserMessage("hello")],
+            stream_fn=client.bind(CHAT),
+            transform_context=unchanged,
+            max_turns=1,
+        )
+    assert result.stop_reason == RunStopReason.ERROR
+    assert result.error is original
+    assert result.turns == 1 and len(provider.calls) == 1
+
+
+async def test_overflow_without_transform_keeps_previous_behaviour():
+    provider = FauxProvider(
+        scripts={
+            "chat": [
+                FauxChatScript(
+                    fail_before_output=ContextOverflowError("prompt is too long")
+                ),
+                FauxChatScript(text="never"),
+            ]
+        },
+        sleep=_no_sleep,
+    )
+    client = AIClient(ModelCatalog.from_dict(CATALOG), providers={"faux": provider})
+    result = await agent_loop(
+        [UserMessage("hi")],
+        stream_fn=client.bind(CHAT),
+        system="sys",
+        max_turns=2,
+    )
+    assert result.stop_reason is RunStopReason.ERROR
+    assert result.turns == 1
+    assert len(provider.calls) == 1
+
+
+async def test_transform_context_sees_isolated_snapshot_and_loop_revalidates():
+    provider = FauxProvider(
+        scripts={"chat": [FauxChatScript(text="answer"), FauxChatScript(text="next")]},
+        sleep=_no_sleep,
+    )
+    client = AIClient(ModelCatalog.from_dict(CATALOG), providers={"faux": provider})
+    bound = client.bind(CHAT)
+    original = [UserMessage("hi")]
+    seen: list[Context] = []
+
+    async def transform(context: Context, *, turn: int, continue_reason: Any):
+        seen.append(copy.deepcopy(context))
+        context.system = "MUTATED"
+        context.tools.clear()
+        context.messages.append(UserMessage("injected"))
+        return PreparedContext(
+            messages=[UserMessage("hi")],
+            estimated_input_tokens=5,
+            reserved_output_tokens=3,
+            prefix_hash="abc",
+        )
+
+    result = await agent_loop(
+        original,
+        stream_fn=bound,
+        system="ORIGINAL",
+        transform_context=transform,
+        max_turns=2,
+    )
+    assert result.stop_reason is RunStopReason.COMPLETED
+    assert original == [UserMessage("hi")]
+    assert seen and seen[0].messages == [UserMessage("hi")]
+    request = provider.calls[0]["context"]
+    assert request.system == "ORIGINAL"
+    assert request.messages == [UserMessage("hi")]
+
+    async def invalid(context: Context, *, turn: int, continue_reason: Any):
+        result_message = ToolResultMessage(
+            tool_call_id="missing", tool_name="x", content="orphan"
+        )
+        return PreparedContext(messages=[result_message])
+
+    result = await agent_loop(
+        original,
+        stream_fn=bound,
+        system="ORIGINAL",
+        transform_context=invalid,
+        max_turns=2,
+    )
+    assert result.stop_reason is RunStopReason.ERROR
+    assert result.turns == 0
+    assert isinstance(result.error, Exception)
+    assert "no matching tool call" in str(result.error)
+
+
+async def test_prepare_failure_does_not_count_a_turn_and_keeps_events():
+    provider = FauxProvider(
+        scripts={"chat": [FauxChatScript(text="never")]}, sleep=_no_sleep
+    )
+    client = AIClient(ModelCatalog.from_dict(CATALOG), providers={"faux": provider})
+    events: list[Any] = []
+
+    async def failing(context: Context, *, turn: int, continue_reason: Any):
+        raise ContextBudgetError("does not fit")
+
+    result = await agent_loop(
+        [UserMessage("hi")],
+        stream_fn=client.bind(CHAT),
+        system="sys",
+        transform_context=failing,
+        on_event=events.append,
+        max_turns=3,
+    )
+    assert result.stop_reason is RunStopReason.ERROR
+    assert result.turns == 0
+    assert isinstance(result.error, ContextBudgetError)
+    assert provider.calls == []
+    assert len([e for e in events if isinstance(e, RunEnd)]) == 1
+    assert [e for e in events if isinstance(e, RunEnd)][0] == RunEnd(
+        RunStopReason.ERROR, 0
+    )

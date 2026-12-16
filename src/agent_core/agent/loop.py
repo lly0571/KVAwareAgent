@@ -22,8 +22,14 @@ from typing import cast
 from jsonschema import Draft202012Validator, SchemaError
 from referencing.exceptions import Unresolvable
 
+from agent_core.agent.context.types import (
+    ContextTransformFn,
+    PreparedContext,
+)
 from agent_core.agent.events import (
     AgentEvent,
+    ContextCompacted,
+    ContextPrepared,
     EventCallback,
     PhaseChanged,
     RunEnd,
@@ -42,12 +48,20 @@ from agent_core.agent.types import (
     RunStopReason,
     StreamFn,
 )
-from agent_core.ai.errors import AIError, ConfigError, ProtocolError
+from agent_core.ai.errors import (
+    AIError,
+    ConfigError,
+    ContextOverflowError,
+    ProtocolError,
+)
 from agent_core.ai.events import StreamDone, StreamError, StreamEvent
 from agent_core.ai.events import TextDelta as AITextDelta
 from agent_core.ai.events import ThinkingDelta as AIThinkingDelta
 from agent_core.ai.events import ThinkingEnd as AIThinkingEnd
 from agent_core.ai.events import ThinkingStart as AIThinkingStart
+from agent_core.ai.events import ToolCallDelta as AIToolCallDelta
+from agent_core.ai.events import ToolCallEnd as AIToolCallEnd
+from agent_core.ai.events import ToolCallStart as AIToolCallStart
 from agent_core.ai.types import (
     AssistantMessage,
     Context,
@@ -147,32 +161,70 @@ async def _close_stream(stream: AsyncIterator[StreamEvent]) -> None:
         await aclose()
 
 
+@dataclass
+class _StreamTracker:
+    """Observe whether an attempt delivered any effective output."""
+
+    has_output: bool = False
+
+
+def _message_has_effective_output(message: AssistantMessage | None) -> bool:
+    """Return whether a partial message contains usable output fields."""
+    if message is None:
+        return False
+    if message.content or (message.thinking or "").strip():
+        return True
+    return any(
+        call.id
+        or call.name
+        or call.raw_arguments
+        or call.arguments
+        or call.parse_error is not None
+        for call in message.tool_calls
+    )
+
+
 async def _consume_stream(
     stream_fn: StreamFn,
     context: Context,
     *,
     turn: int,
     on_event: EventCallback | None,
+    tracker: _StreamTracker | None = None,
 ) -> AssistantMessage:
     """Consume one logical model call and return its terminal message.
 
     Text and reasoning deltas are forwarded as they arrive, in stream order.
     A terminal message never replays reasoning that was already streamed.
     The stream is always closed before control returns or an exception
-    leaves this coroutine.
+    leaves this coroutine. ``tracker`` records whether any effective text,
+    reasoning or tool-call delta was received.
     """
     stream = stream_fn(context, RequestOptions())
     try:
         message: AssistantMessage | None = None
         async for event in stream:
             if isinstance(event, AITextDelta):
+                if event.text and tracker is not None:
+                    tracker.has_output = True
                 await _notify(on_event, TextDelta(turn=turn, text=event.text))
             elif isinstance(event, AIThinkingStart):
                 await _notify(on_event, ThinkingStart(turn=turn))
             elif isinstance(event, AIThinkingDelta):
+                if event.text and tracker is not None:
+                    tracker.has_output = True
                 await _notify(on_event, ThinkingDelta(turn=turn, text=event.text))
             elif isinstance(event, AIThinkingEnd):
                 await _notify(on_event, ThinkingEnd(turn=turn))
+            elif isinstance(event, (AIToolCallStart, AIToolCallDelta, AIToolCallEnd)):
+                if tracker is not None:
+                    if isinstance(event, AIToolCallDelta):
+                        if event.arguments_delta:
+                            tracker.has_output = True
+                    elif isinstance(event, AIToolCallStart):
+                        tracker.has_output = True
+                    else:
+                        tracker.has_output = True
             elif isinstance(event, StreamDone):
                 message = event.message
                 break
@@ -370,6 +422,7 @@ async def agent_loop(
     max_turns: int = 15,
     max_tool_concurrency: int = 4,
     on_event: EventCallback | None = None,
+    transform_context: ContextTransformFn | None = None,
 ) -> AgentLoopResult:
     """Run a bounded multi-turn agent conversation.
 
@@ -390,6 +443,12 @@ async def agent_loop(
         max_tool_concurrency: Maximum number of concurrency-safe calls
             running at once inside one safe group. Must be positive.
         on_event: Optional observer callback for ordered notifications.
+        transform_context: Optional async context strategy, called once per
+            preparation with an isolated context snapshot and the keyword
+            arguments ``turn`` and ``continue_reason``. It returns a
+            :class:`PreparedContext`; the loop preserves the original system
+            text and tool snapshot and validates the projected history again.
+            When omitted, the complete committed history is sent unchanged.
 
     Returns:
         The newly committed messages, turn count, stop reason and final
@@ -424,36 +483,144 @@ async def agent_loop(
     error: Exception | None = None
     continue_reason = ContinueReason.INITIAL
     current_phase = AgentPhase.IDLE
+    recovered_in_turn = False
+    rejected_messages: list[Message] | None = None
 
     async def enter(phase: AgentPhase, reason: ContinueReason | None = None) -> None:
         nonlocal current_phase
         current_phase = phase
         await _notify(on_event, PhaseChanged(phase, reason))
 
+    def record_feedback(
+        prepared: PreparedContext, message: AssistantMessage | None
+    ) -> None:
+        feedback = prepared.feedback
+        if feedback is None:
+            return
+        try:
+            feedback.record_response(message)
+        except Exception:
+            # Observers and optional usage feedback never fail a run.
+            return
+
     try:
-        while turns < max_turns:
-            turns += 1
+        while turns < max_turns or continue_reason is ContinueReason.CONTEXT_RECOVERY:
+            preparing_recovery = continue_reason is ContinueReason.CONTEXT_RECOVERY
+            logical_turn = turns if preparing_recovery else turns + 1
             await enter(AgentPhase.PREPARING_CONTEXT, continue_reason)
-            context = Context(
+            context_snapshot = Context(
                 messages=copy.deepcopy(history),
                 system=system,
                 tools=copy.deepcopy(list(runtime.definitions)),
             )
+            prepared: PreparedContext
+            if transform_context is None:
+                prepared = PreparedContext(messages=copy.deepcopy(history))
+            else:
+                try:
+                    prepared = cast(
+                        PreparedContext,
+                        await transform_context(
+                            context_snapshot,
+                            turn=logical_turn,
+                            continue_reason=continue_reason,
+                        ),
+                    )
+                    if not isinstance(prepared, PreparedContext):
+                        raise ConfigError(
+                            "transform_context must return a PreparedContext"
+                        )
+                    validate_history(list(prepared.messages))
+                except Exception as exc:
+                    error = exc
+                    stop_reason = RunStopReason.ERROR
+                    break
+                if preparing_recovery and list(prepared.messages) == rejected_messages:
+                    # A custom transform may not implement overflow recovery.
+                    # Surface the original error instead of replaying its input.
+                    stop_reason = RunStopReason.ERROR
+                    break
+                rejected_messages = None
+                error = None
+                if prepared.compaction is not None:
+                    record = prepared.compaction
+                    await _notify(
+                        on_event,
+                        ContextCompacted(
+                            turn=logical_turn,
+                            continue_reason=continue_reason,
+                            context_version=record.version,
+                            prefix_hash=prepared.prefix_hash or "",
+                            tokens_before=record.tokens_before,
+                            tokens_after=record.tokens_after,
+                            retained_prefix_tokens=record.retained_prefix_tokens,
+                            summary_duration_ms=record.duration_ms,
+                            summary_usage=record.usage,
+                        ),
+                    )
+                await _notify(
+                    on_event,
+                    ContextPrepared(
+                        turn=logical_turn,
+                        continue_reason=continue_reason,
+                        context_version=prepared.context_version,
+                        prefix_hash=prepared.prefix_hash or "",
+                        estimated_input_tokens=prepared.estimated_input_tokens,
+                        reserved_output_tokens=prepared.reserved_output_tokens,
+                    ),
+                )
+            request_context = Context(
+                messages=copy.deepcopy(list(prepared.messages)),
+                system=system,
+                tools=copy.deepcopy(list(runtime.definitions)),
+            )
+            if not preparing_recovery:
+                turns += 1
+                logical_turn = turns
+                recovered_in_turn = False
             await enter(AgentPhase.GENERATING)
+            tracker = _StreamTracker()
             try:
                 message = await _consume_stream(
-                    stream_fn, context, turn=turns, on_event=on_event
+                    stream_fn,
+                    request_context,
+                    turn=logical_turn,
+                    on_event=on_event,
+                    tracker=tracker,
                 )
+            except ContextOverflowError as exc:
+                record_feedback(prepared, exc.partial_message)
+                has_output = tracker.has_output or _message_has_effective_output(
+                    exc.partial_message
+                )
+                if (
+                    not has_output
+                    and not recovered_in_turn
+                    and transform_context is not None
+                ):
+                    recovered_in_turn = True
+                    continue_reason = ContinueReason.CONTEXT_RECOVERY
+                    rejected_messages = request_context.messages
+                    error = exc
+                    final_message = exc.partial_message
+                    continue
+                error = exc
+                final_message = exc.partial_message
+                stop_reason = RunStopReason.ERROR
+                break
             except AIError as exc:
+                record_feedback(prepared, exc.partial_message)
                 error = exc
                 final_message = exc.partial_message
                 stop_reason = RunStopReason.ERROR
                 break
             except Exception as exc:
+                record_feedback(prepared, None)
                 error = exc
                 final_message = None
                 stop_reason = RunStopReason.ERROR
                 break
+            record_feedback(prepared, message)
             final_message = message
             if message.stop_reason == "stop":
                 if message.tool_calls:
@@ -482,7 +649,7 @@ async def agent_loop(
                 results = await _execute_tool_calls(
                     message.tool_calls,
                     runtime,
-                    turn=turns,
+                    turn=logical_turn,
                     on_event=on_event,
                     max_concurrency=max_tool_concurrency,
                 )
@@ -494,6 +661,7 @@ async def agent_loop(
                     stop_reason = RunStopReason.MAX_TURNS
                     break
                 continue_reason = ContinueReason.TOOL_RESULTS
+                recovered_in_turn = False
                 continue
             if message.stop_reason == "length":
                 if message.tool_calls:
@@ -505,7 +673,7 @@ async def agent_loop(
                     await enter(AgentPhase.EXECUTING_TOOLS)
                     results = await _backfill_truncated_calls(
                         message.tool_calls,
-                        turn=turns,
+                        turn=logical_turn,
                         on_event=on_event,
                     )
                     history.append(message)
@@ -516,6 +684,7 @@ async def agent_loop(
                         stop_reason = RunStopReason.MAX_TURNS
                         break
                     continue_reason = ContinueReason.TOOL_RESULTS
+                    recovered_in_turn = False
                     continue
                 error = AIError("Model output was truncated by the output length limit")
                 stop_reason = RunStopReason.ERROR

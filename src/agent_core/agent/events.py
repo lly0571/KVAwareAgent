@@ -13,10 +13,12 @@ from dataclasses import dataclass
 from typing import ClassVar
 
 from agent_core.agent.types import AgentPhase, ContinueReason, RunStopReason
-from agent_core.ai.types import ToolCall, ToolResultMessage
+from agent_core.ai.types import ToolCall, ToolResultMessage, Usage
 
 __all__ = [
     "AgentEvent",
+    "ContextCompacted",
+    "ContextPrepared",
     "EventCallback",
     "PhaseChanged",
     "RunEnd",
@@ -42,6 +44,61 @@ class PhaseChanged:
     phase: AgentPhase
     continue_reason: ContinueReason | None = None
     type: ClassVar[str] = "phase_changed"
+
+
+@dataclass(frozen=True)
+class ContextPrepared:
+    """A model-visible context projection is ready for one local turn.
+
+    Attributes:
+        turn: One-based logical turn being prepared.
+        continue_reason: Why preparation happened, including
+            ``CONTEXT_RECOVERY`` for a retry of the same logical turn.
+        context_version: Version of the active context state (``0`` before
+            compaction).
+        prefix_hash: Static prefix digest for the request.
+        estimated_input_tokens: Estimated or usage-anchored input tokens.
+        reserved_output_tokens: Output tokens reserved for this request.
+    """
+
+    turn: int
+    continue_reason: ContinueReason
+    context_version: int
+    prefix_hash: str
+    estimated_input_tokens: int | None
+    reserved_output_tokens: int | None
+    type: ClassVar[str] = "context_prepared"
+
+
+@dataclass(frozen=True)
+class ContextCompacted:
+    """History was compacted into a new summary checkpoint.
+
+    Ordinary listeners only see counts, versions and timing; the summary
+    text itself is not part of this event.
+
+    Attributes:
+        turn: One-based logical turn whose preparation compacted.
+        continue_reason: Why preparation happened.
+        context_version: New checkpoint version.
+        prefix_hash: Static prefix digest that remained unchanged.
+        tokens_before: Estimated full input tokens before compaction.
+        tokens_after: Estimated full input tokens after compaction.
+        retained_prefix_tokens: Estimated tokens of the static prefix.
+        summary_duration_ms: Wall-clock duration across all summary stages.
+        summary_usage: Combined usage of the successful summary stages.
+    """
+
+    turn: int
+    continue_reason: ContinueReason
+    context_version: int
+    prefix_hash: str
+    tokens_before: int
+    tokens_after: int
+    retained_prefix_tokens: int
+    summary_duration_ms: float | None
+    summary_usage: Usage | None
+    type: ClassVar[str] = "context_compacted"
 
 
 @dataclass(frozen=True)
@@ -144,6 +201,8 @@ class RunEnd:
 
 type AgentEvent = (
     PhaseChanged
+    | ContextPrepared
+    | ContextCompacted
     | TextDelta
     | ThinkingStart
     | ThinkingDelta

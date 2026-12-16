@@ -2,6 +2,8 @@
 
 from agent_core.agent.events import (
     AgentEvent,
+    ContextCompacted,
+    ContextPrepared,
     EventCallback,
     PhaseChanged,
     RunEnd,
@@ -25,6 +27,8 @@ from agent_core.agent.types import (
 __all__ = [
     "AgentEvent",
     "AgentLoopResult",
+    "ContextCompacted",
+    "ContextPrepared",
     "AgentPhase",
     "AgentTool",
     "ContinueReason",
