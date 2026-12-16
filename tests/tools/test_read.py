@@ -19,7 +19,7 @@ from agent_core.ai import (
     UserMessage,
 )
 from agent_core.ai.providers.faux import FauxChatScript, FauxProvider
-from kvagent.tools.coding import read as read_module
+from kvagent.tools import _file_pages
 from kvagent.tools.coding._workspace import WorkspacePathError
 from kvagent.tools.coding.read import (
     PROMPT_GUIDELINES,
@@ -215,24 +215,37 @@ async def test_invalid_offset_and_limit_are_rejected(workspace: Path):
 
 
 async def test_cancelled_read_closes_file_handle(workspace: Path, monkeypatch):
-    monkeypatch.setattr(read_module, "_CHUNK_SIZE", 64)
+    monkeypatch.setattr(_file_pages, "CHUNK_SIZE", 64)
     big = workspace / "huge.txt"
     big.write_bytes(b"a\n" * (5 * 1024 * 1024))  # 10 MB, 5M lines
-    cancel = threading.Event()
+
+    class CancellingEvent(threading.Event):
+        """Cancel deterministically after a few chunk checks.
+
+        A wall-clock timer can be starved by a busy CPU, making this
+        cancellation assertion flaky without changing read behavior.
+        """
+
+        def __init__(self, checks: int) -> None:
+            super().__init__()
+            self.checks = 0
+            self._cancel_after = checks
+
+        def is_set(self) -> bool:
+            self.checks += 1
+            return self.checks >= self._cancel_after
+
+    cancel = CancellingEvent(3)
     done = threading.Event()
-    timer = threading.Timer(0.05, cancel.set)
-    timer.start()
-    try:
-        page = read_module._read_page_sync(big, 1, None, cancel, done)
-    finally:
-        timer.cancel()
+    page = _file_pages.read_file_page_sync(big, 1, None, cancel, done)
     assert page is None
+    assert cancel.checks == 3
     # The worker exited its ``with`` block, so the handle is closed.
     assert done.is_set()
 
 
 async def test_cancelled_execute_propagates_cancellation(workspace: Path, monkeypatch):
-    monkeypatch.setattr(read_module, "_CHUNK_SIZE", 64)
+    monkeypatch.setattr(_file_pages, "CHUNK_SIZE", 64)
     big = workspace / "huge.txt"
     big.write_bytes(b"a\n" * (5 * 1024 * 1024))
     tool = create_read_tool(workspace)
