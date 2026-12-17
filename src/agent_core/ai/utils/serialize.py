@@ -17,9 +17,13 @@ from agent_core.ai.errors import ConfigError
 from agent_core.ai.types import (
     AssistantMessage,
     Context,
+    ImageContent,
+    InputContent,
+    TextContent,
     ToolDefinition,
     ToolResultMessage,
     UserMessage,
+    iter_content_blocks,
 )
 
 __all__ = ["canonical_json", "context_digest", "serialize_context"]
@@ -74,6 +78,34 @@ def _serialize_tool_call(call: Any) -> dict[str, Any]:
     }
 
 
+def serialize_content(content: InputContent) -> str | list[dict[str, Any]]:
+    """Serialize message content without embedding raw image bytes.
+
+    Plain strings stay strings so pure-text request digests are unchanged.
+    Block sequences become ordered wire-like mappings; images carry only
+    MIME, dimensions, byte length and SHA-256 digest, never data URLs or raw
+    bytes.
+    """
+    if isinstance(content, str):
+        return content
+    serialized: list[dict[str, Any]] = []
+    for block in iter_content_blocks(content):
+        if isinstance(block, TextContent):
+            serialized.append({"type": "text", "text": block.text})
+        elif isinstance(block, ImageContent):
+            serialized.append(
+                {
+                    "type": "image",
+                    "mime_type": block.mime_type,
+                    "width": block.width,
+                    "height": block.height,
+                    "bytes": len(block.data),
+                    "sha256": hashlib.sha256(block.data).hexdigest(),
+                }
+            )
+    return serialized
+
+
 def serialize_message(message: Any) -> dict[str, Any]:
     """Serialize one message into its protocol-neutral wire shape.
 
@@ -90,7 +122,10 @@ def serialize_message(message: Any) -> dict[str, Any]:
         ConfigError: If the message type is unknown.
     """
     if isinstance(message, UserMessage):
-        payload: dict[str, Any] = {"role": "user", "content": message.content}
+        payload: dict[str, Any] = {
+            "role": "user",
+            "content": serialize_content(message.content),
+        }
         if message.name:
             payload["name"] = message.name
         return payload
@@ -110,7 +145,7 @@ def serialize_message(message: Any) -> dict[str, Any]:
             "role": "tool",
             "tool_call_id": message.tool_call_id,
             "name": message.tool_name,
-            "content": message.content,
+            "content": serialize_content(message.content),
             "is_error": message.is_error,
         }
     raise ConfigError(f"Unsupported message type {type(message).__qualname__}")
@@ -128,6 +163,13 @@ def validate_history(messages: list[Any]) -> None:
     """
     pending: deque[str] = deque()
     for index, message in enumerate(messages):
+        if isinstance(message, (UserMessage, ToolResultMessage)):
+            try:
+                list(iter_content_blocks(message.content))
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(
+                    f"Message {index}: invalid content blocks: {exc}"
+                ) from exc
         if isinstance(message, ToolResultMessage):
             if not pending:
                 raise ConfigError(

@@ -42,7 +42,17 @@ from agent_core.agent import (
     agent_loop,
 )
 from agent_core.agent.context import ContextBudget, ContextManager
-from agent_core.ai import AIClient, ModelRef, ToolCall, UserMessage
+from agent_core.ai import (
+    AIClient,
+    ImageContent,
+    InputContent,
+    ModelRef,
+    TextContent,
+    ToolCall,
+    UserMessage,
+    extract_text,
+    iter_content_blocks,
+)
 from agent_core.ai.compat import get_compat
 from kvagent.prompts import (
     ProjectInstructionsError,
@@ -214,6 +224,7 @@ def build_preset_tools(
     find_rg: Callable[[], str | None] | None = None,
     search_provider: SearchProvider | None = None,
     fetch_provider: FetchProvider | None = None,
+    supports_images: bool = False,
 ) -> tuple[list[AgentTool], list[str]]:
     """Assemble the fixed tool list for one preset.
 
@@ -224,6 +235,9 @@ def build_preset_tools(
             :func:`shutil.which`.
         search_provider: Backend for ``web_search`` in the research preset.
         fetch_provider: Backend for ``web_fetch`` in the research preset.
+        supports_images: Whether the read tool of readonly/coding presets may
+            return image blocks. The CLI sets this from the resolved model's
+            ``supports_images`` capability.
 
     Returns:
         The tools to pass to :func:`agent_loop` and human-readable notices
@@ -245,7 +259,7 @@ def build_preset_tools(
         ], notices
 
     root = workspace.expanduser().resolve()
-    tools: list[AgentTool] = [create_read_tool(root)]
+    tools: list[AgentTool] = [create_read_tool(root, supports_images=supports_images)]
     rg_path = (find_rg or _find_ripgrep)()
     if rg_path is None:
         notices.append(
@@ -505,8 +519,39 @@ def _tool_parameters(name: str, arguments: dict[str, Any]) -> list[tuple[str, st
     return parts
 
 
-def _result_detail(name: str, content: str, arguments: dict[str, Any]) -> str:
+def _plain_text(content: InputContent) -> str:
+    """Return text content without ever stringifying block objects or bytes."""
+    return content if isinstance(content, str) else extract_text(content)
+
+
+def _image_blocks(content: InputContent) -> list[ImageContent]:
+    if isinstance(content, str):
+        return []
+    return [
+        block
+        for block in iter_content_blocks(content)
+        if isinstance(block, ImageContent)
+    ]
+
+
+def _image_summary(content: InputContent) -> str | None:
+    """Describe image blocks safely without bytes, base64 or data URLs."""
+    images = _image_blocks(content)
+    if not images:
+        return None
+    details = ", ".join(
+        f"{image.mime_type} {image.width}x{image.height}" for image in images
+    )
+    noun = "image" if len(images) == 1 else "images"
+    return f"returned {len(images)} {noun} ({details})"
+
+
+def _result_detail(name: str, content: InputContent, arguments: dict[str, Any]) -> str:
     """Summarize a successful result without implying complete output size."""
+    image_detail = _image_summary(content)
+    if image_detail is not None:
+        return image_detail
+    text = _plain_text(content)
     if name == "write":
         return "wrote file"
     if name == "edit":
@@ -516,18 +561,18 @@ def _result_detail(name: str, content: str, arguments: dict[str, Any]) -> str:
             return f"replaced {len(edits)} block{suffix}"
         return "replaced"
     if name == "bash":
-        if content == "(no output)":
+        if text == "(no output)":
             return "succeeded, no output"
-        return f"succeeded, returned {_byte_count(content):,} bytes"
+        return f"succeeded, returned {_byte_count(text):,} bytes"
     if name == "grep":
-        if content == "No matches found.":
+        if text == "No matches found.":
             return "no matches"
-        return f"returned {_byte_count(content):,} bytes"
+        return f"returned {_byte_count(text):,} bytes"
     if name == "web_search":
-        if content.startswith("No results found"):
+        if text.startswith("No results found"):
             return "no results"
-        return f"returned {_byte_count(content):,} bytes"
-    return f"returned {_byte_count(content):,} bytes"
+        return f"returned {_byte_count(text):,} bytes"
+    return f"returned {_byte_count(text):,} bytes"
 
 
 def _one_line(text: str, *, limit: int = _ERROR_WIDTH) -> str:
@@ -739,7 +784,7 @@ class _OutputRenderer:
         elapsed_ms = round(max(0.0, (self._clock() - started_at) * 1000))
         name = _sanitize_inline(event.call.name) or "(unknown)"
         if event.result.is_error:
-            detail = _one_line(event.result.content)
+            detail = _one_line(_plain_text(event.result.content))
             self._write_stderr(
                 f"[tool error] {name} #{sequence}: {detail} · {elapsed_ms} ms"
             )
@@ -749,8 +794,19 @@ class _OutputRenderer:
         )
         self._write_stderr(f"[tool ok] {name} #{sequence} {detail} · {elapsed_ms} ms")
         if self._verbose:
-            for line in _terminal_safe(event.result.content).splitlines():
-                self._write_stderr(f"  | {line}")
+            content = event.result.content
+            if isinstance(content, str):
+                for line in _terminal_safe(content).splitlines():
+                    self._write_stderr(f"  | {line}")
+                return
+            for block in iter_content_blocks(content):
+                if isinstance(block, TextContent):
+                    for line in _terminal_safe(block.text).splitlines():
+                        self._write_stderr(f"  | {line}")
+                elif isinstance(block, ImageContent):
+                    self._write_stderr(
+                        f"  | [image: {block.mime_type}, {block.width}x{block.height}]"
+                    )
 
 
 @asynccontextmanager
@@ -857,12 +913,18 @@ async def run_question(
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     root = workspace
+    resolver = getattr(client, "resolve", None)
+    entry = resolver(ref) if callable(resolver) else None
+    config = getattr(entry, "config", None)
+    model_name = getattr(config, "model", None)
+    model_supports_images = bool(getattr(config, "supports_images", False))
     tools, notices = build_preset_tools(
         preset,
         root,
         find_rg=find_rg,
         search_provider=search_provider,
         fetch_provider=fetch_provider,
+        supports_images=model_supports_images,
     )
     for notice in notices:
         print(notice, file=err)
@@ -884,10 +946,6 @@ async def run_question(
                 for skill in discovery.skills
             ]
 
-    resolver = getattr(client, "resolve", None)
-    entry = resolver(ref) if callable(resolver) else None
-    config = getattr(entry, "config", None)
-    model_name = getattr(config, "model", None)
     configured_window = getattr(config, "context_window", None)
     configured_output = getattr(config, "max_output_tokens", None)
     effective_window = configured_window
@@ -963,6 +1021,7 @@ async def run_question(
                 stream_fn=bound,
                 summarize_template=load_template("summarize.md"),
                 update_summary_template=load_template("update_summary.md"),
+                protocol=getattr(config, "api", None),
                 replay_thinking=replay_thinking,
                 namespace=snapshot.namespace,
                 prefix_hash=snapshot.prefix_hash,

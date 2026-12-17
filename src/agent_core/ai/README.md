@@ -2,7 +2,7 @@
 
 [模块设计](../../../docs/modules/01-llm.md) · [模型目录示例](../../../examples/models.yaml) · [Phase 1 验收记录](../../../docs/acceptance/phase1-ai-layer.md)
 
-`AIClient` 提供 Chat、Embedding、Rerank 和 Decision 四类异步调用。应用指定模型配置，AI Layer 负责把请求发给对应服务，将响应转换为 Python 消息、事件或类型化结果。Agent Core 只需接收一个绑定好的 Chat 流函数。节点选择、工具执行和会话存储由上层处理。
+`AIClient` 提供 Chat、Embedding、Rerank 和 Decision 四类异步调用。应用指定模型配置，AI Layer 负责把请求发给对应服务，将响应转换为 Python 消息、事件或类型化结果。Chat 消息支持有序文本/图片块；Agent Core 只需接收一个绑定好的 Chat 流函数。节点选择、工具执行和会话存储由上层处理。
 
 ## 代码结构与调用路径
 
@@ -35,12 +35,13 @@ Provider 的 `type` 决定如何连接服务，模型的 `api` 决定如何收�
 
 | Provider `type` | 模型 `api` | 适配器使用的接口 |
 |---|---|---|
-| `openai-compatible` | [`openai-completions`](api/openai_completions.py) · [`openai-embeddings`](api/openai_embeddings.py) | 异步 SDK 的 Chat Completions 和 Embeddings |
+| `openai-compatible` | [`openai-completions`](api/openai_completions.py) · [`vllm-completions`](api/openai_completions.py) · [`openai-embeddings`](api/openai_embeddings.py) | 异步 SDK 的 Chat Completions 和 Embeddings；两个 Chat 协议共用适配器，只在工具结果图片发送方式上不同 |
 | `jina` | [`jina-rerank`](api/jina_rerank.py) | `POST /rerank` |
 | `typesafe` | [`typesafe-system-one`](api/typesafe_system_one.py) | `POST /systemone` |
 | `faux` | `faux-chat` · `faux-embedding` · `faux-rerank` · `faux-decision` | 进程内脚本，按 `model_id` 查找 |
 
 `ModelRef(provider_id, model_id)` 定位 `providers[provider_id].models[model_id]`。示例中的 `local-chat.thinker` 和 `local-chat.fast` 都向服务发送 `model: Qwen4-35B-A3B-NVFP4`，各自保留独立的推理和采样默认值。配置时请按上表配对，当前目录加载阶段不会排除所有不兼容的组合。
+`ChatModelConfig.supports_images` 默认 `false`，与 `supports_tools` 独立，必须按部署显式开启；模型名或 `vllm-completions` 选择都不能推断视觉能力。
 
 ### 选择推理档位
 
@@ -209,6 +210,21 @@ OpenAI SDK 的自动重试已关闭。AI Layer 默认最多额外尝试两次，
 - **推理与采样**由 [Compat Profile](compat/qwen.py) 映射。旧版开关式部署可继续使用 `qwen-thinking-toggle`，将 `"on"` 和 `"off"` 映射为 `chat_template_kwargs.enable_thinking`。采样值按 profile 默认、模型默认、`sampling_by_reasoning`、`RequestOptions` 的顺序覆盖，保留显式的零。
 - **扩展参数**按路径合并。Chat 拒绝修改已有的不同值，包括模型配置里的普通扩展参数。其余三类允许单次覆盖普通扩展参数，协议管理字段必须与已生成的值一致。Embedding 的 `input` 和 `dimensions` 始终保留给适配器，不能通过 `extra_body` 注入。
 - **用量**保留服务实际报告的值。缺失字段用 `None` 表示，显式报告的零保留为 `0`。`input_tokens` 已含缓存命中部分，`output_tokens` 已含 `reasoning_tokens`，统计时避免重复相加。
+
+### 多模态消息
+
+从 `agent_core.ai` 导入 `TextContent`、`ImageContent` 和 `InputContent`。`UserMessage` 与 `ToolResultMessage` 的 `content` 接受普通字符串或非空块元组（传入列表会规范化为元组）；纯文本构造保持原写法。
+
+```python
+from agent_core.ai import ImageContent, TextContent, UserMessage
+
+image = ImageContent.from_bytes(png_bytes)
+question = UserMessage(content=(TextContent("描述这张图片"), image))
+```
+
+`ImageContent.from_bytes` 只接受字节，不解析路径或 URL；需要用可选 `vision` 依赖组的 Pillow，在构建消息时完成解码、EXIF 方向校正、缩放和 PNG/JPEG 输出。元数据由实际字节推导，声明矛盾时报错；`data` 字段不进入 `repr`，请求和日志应使用 `extract_text` 或块遍历，禁止字符串化块对象。每条请求最多 8 张、合计 base64 不超过 16 MiB；`supports_images=false` 时直接传图返回 `CapabilityError`，两种 Chat 协议与 Faux 都在网络请求或脚本消费前执行相同校验。
+
+`openai-completions` 把工具结果改为仅文本占位，并在批末追加一条合成 User 消息承载所有工具图片；`vllm-completions` 在 `role=tool` 的 `content` 中直接发送有序 `text` / `image_url` 块，不追加消息。两者都保留用户图片顺序、工具调用 ID、调用顺序和 reasoning 回放；合成消息不进入原始历史、摘要或事件。请求拒绝该格式时按原错误分类结束，不自动换协议。
 
 ## 扩展与验证
 

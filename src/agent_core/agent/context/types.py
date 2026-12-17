@@ -37,7 +37,7 @@ class ContextBudgetError(ContextError):
 
 
 class CompactionError(ContextError):
-    """Compaction could not produce a shorter, valid context."""
+    """Compaction could not produce a valid context that relieves pressure."""
 
 
 @dataclass(frozen=True)

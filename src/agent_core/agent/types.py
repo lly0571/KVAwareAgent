@@ -16,6 +16,7 @@ from agent_core.ai.events import StreamEvent
 from agent_core.ai.types import (
     AssistantMessage,
     Context,
+    InputContent,
     Message,
     RequestOptions,
     ToolDefinition,
@@ -92,7 +93,9 @@ class AgentTool:
     Attributes:
         definition: Name, description and JSON Schema shown to the model.
         execute: Async callable called with validated arguments. It returns
-            model-facing text; raising an exception reports a tool error.
+            model-facing text or ordered content blocks (:type:`InputContent`);
+            raising an exception reports a tool error. Arbitrary objects are
+            never stringified into a result.
         concurrency_safe: Whether calls of this tool may run concurrently
             with other concurrency-safe calls in the same batch. Defaults
             to ``False``, meaning the call runs exclusively: it waits for
@@ -102,7 +105,7 @@ class AgentTool:
     """
 
     definition: ToolDefinition
-    execute: Callable[[dict[str, Any]], Awaitable[str]]
+    execute: Callable[[dict[str, Any]], Awaitable[InputContent]]
     concurrency_safe: bool = False
 
 

@@ -77,7 +77,7 @@ from agent_core.ai.types import (
     Usage,
 )
 from agent_core.ai.utils.extra_body import resolve_extra_body
-from agent_core.ai.utils.serialize import validate_history
+from agent_core.ai.utils.multimodal import validate_chat_request
 
 __all__ = [
     "FauxChatScript",
@@ -379,7 +379,7 @@ class FauxChatAdapter:
             raise ConfigError(
                 f"faux-chat requires a ChatModelConfig, got {type(config).__name__}"
             )
-        validate_history(context.messages)
+        validate_chat_request(config, context.messages, has_tools=bool(context.tools))
         resolve_reasoning(config, options)
         return self._stream(provider, entry, config, context, options)
 

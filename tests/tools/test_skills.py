@@ -43,7 +43,9 @@ def write_skill(
 
 
 async def _call(tool: AgentTool, arguments: dict[str, Any]) -> str:
-    return await tool.execute(arguments)
+    result = await tool.execute(arguments)
+    assert isinstance(result, str)
+    return result
 
 
 def test_missing_directories_are_silently_skipped(tmp_path: Path):

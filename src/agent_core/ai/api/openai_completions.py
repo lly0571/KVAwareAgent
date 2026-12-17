@@ -60,6 +60,7 @@ from agent_core.ai.events import (
     ToolCallEnd,
     ToolCallStart,
 )
+from agent_core.ai.images import data_url
 from agent_core.ai.models import ChatModelConfig, ModelEntry
 from agent_core.ai.providers.openai_compatible import OpenAICompatibleProvider
 from agent_core.ai.registry import API_REGISTRY, APISpec, Provider
@@ -68,18 +69,29 @@ from agent_core.ai.transport.retry import RetryExecutor
 from agent_core.ai.types import (
     AssistantMessage,
     Context,
+    ImageContent,
+    InputContent,
     RequestOptions,
     StopReason,
+    TextContent,
     ToolCall,
     ToolDefinition,
     ToolResultMessage,
     Usage,
     UserMessage,
+    extract_text,
+    iter_content_blocks,
+    iter_content_images,
 )
-from agent_core.ai.utils.serialize import validate_history
+from agent_core.ai.utils.multimodal import (
+    AttachmentRef,
+    attachment_label,
+    tool_result_attachment_text,
+    validate_chat_request,
+)
 from agent_core.ai.utils.usage import merge_usage, usage_from_details
 
-__all__ = ["OpenAICompletionsAdapter", "build_request_body"]
+__all__ = ["OpenAICompletionsAdapter", "build_request_body", "wire_projection"]
 
 _DEFAULT_REASONING_FIELDS: tuple[str, ...] = ("reasoning_content", "reasoning")
 """Reasoning delta fields checked when no compat profile is configured."""
@@ -137,49 +149,193 @@ def _tool_payload(tool: ToolDefinition) -> dict[str, Any]:
     }
 
 
-def _convert_message(message: Any, profile: CompatProfile | None) -> dict[str, Any]:
-    """Convert one unified message into its OpenAI wire shape.
+def _image_url_block(image: ImageContent) -> dict[str, Any]:
+    """Build one OpenAI ``image_url`` content part from an image block."""
+    return {
+        "type": "image_url",
+        "image_url": {"url": data_url(image.mime_type, image.data)},
+    }
+
+
+def _convert_blocks(content: InputContent) -> str | list[dict[str, Any]]:
+    """Convert user or inline tool blocks into OpenAI content parts.
+
+    Plain strings stay strings. Block tuples keep their original order and
+    generate data URLs only here at request construction time.
+    """
+    if isinstance(content, str):
+        return content
+    parts: list[dict[str, Any]] = []
+    for block in iter_content_blocks(content):
+        if isinstance(block, TextContent):
+            parts.append({"type": "text", "text": block.text})
+        elif isinstance(block, ImageContent):
+            parts.append(_image_url_block(block))
+    return parts
+
+
+def _convert_assistant(
+    message: AssistantMessage, profile: CompatProfile | None
+) -> dict[str, Any]:
+    """Convert one assistant message into its OpenAI wire shape."""
+    payload: dict[str, Any] = {"role": "assistant", "content": message.content}
+    if profile is not None and profile.replay_thinking and message.thinking:
+        payload[profile.replay_field] = message.thinking
+    if message.tool_calls:
+        payload["tool_calls"] = [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": call.name,
+                    "arguments": call.raw_arguments,
+                },
+            }
+            for call in message.tool_calls
+        ]
+    return payload
+
+
+def _convert_user(message: UserMessage) -> dict[str, Any]:
+    """Convert one user message, preserving ordered text and image blocks."""
+    payload: dict[str, Any] = {
+        "role": "user",
+        "content": _convert_blocks(message.content),
+    }
+    if message.name:
+        payload["name"] = message.name
+    return payload
+
+
+def _convert_tool_result(
+    message: ToolResultMessage,
+    *,
+    inline_images: bool,
+    attachment_start: int,
+) -> tuple[dict[str, Any], tuple[AttachmentRef, ...], int]:
+    """Convert one tool result according to the selected protocol."""
+    payload: dict[str, Any] = {
+        "role": "tool",
+        "tool_call_id": message.tool_call_id,
+    }
+    if isinstance(message.content, str):
+        payload["content"] = message.content
+        return payload, (), attachment_start
+    images = list(iter_content_images(message.content))
+    if not images:
+        payload["content"] = extract_text(message.content)
+        return payload, (), attachment_start
+    if inline_images:
+        payload["content"] = _convert_blocks(message.content)
+        return payload, (), attachment_start
+    text, attachments, next_index = tool_result_attachment_text(
+        message.content, attachment_start
+    )
+    payload["content"] = text
+    return payload, attachments, next_index
+
+
+def _convert_messages(
+    messages: list[Any], profile: CompatProfile | None, *, inline_tool_images: bool
+) -> list[dict[str, Any]]:
+    """Convert validated unified history into OpenAI wire messages.
+
+    In batch-attachment mode, images returned by one assistant tool batch are
+    moved into exactly one synthetic user message appended after that batch.
+    Synthetic messages never enter unified history, summaries or new_messages.
+    """
+    converted: list[dict[str, Any]] = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        if isinstance(message, UserMessage):
+            converted.append(_convert_user(message))
+            index += 1
+            continue
+        if isinstance(message, AssistantMessage):
+            converted.append(_convert_assistant(message, profile))
+            index += 1
+            if not message.tool_calls:
+                continue
+            call_count = len(message.tool_calls)
+            batch = messages[index : index + call_count]
+            if len(batch) != call_count or not all(
+                isinstance(item, ToolResultMessage) for item in batch
+            ):
+                raise ConfigError("Tool result batch is incomplete")
+            attachment_start = 1
+            batch_attachments: list[tuple[int, ToolResultMessage, AttachmentRef]] = []
+            for result_index, result in enumerate(batch, start=1):
+                assert isinstance(result, ToolResultMessage)
+                tool_payload, attachments, next_index = _convert_tool_result(
+                    result,
+                    inline_images=inline_tool_images,
+                    attachment_start=attachment_start,
+                )
+                converted.append(tool_payload)
+                attachment_start = next_index
+                for attachment in attachments:
+                    batch_attachments.append((result_index, result, attachment))
+            index += call_count
+            if batch_attachments and not inline_tool_images:
+                user_parts: list[dict[str, Any]] = []
+                for result_index, result, attachment in batch_attachments:
+                    user_parts.append(
+                        {
+                            "type": "text",
+                            "text": attachment_label(
+                                result_index=result_index,
+                                attachment_index=attachment.attachment_index,
+                                tool_name=result.tool_name,
+                                tool_call_id=result.tool_call_id,
+                                image=attachment.image,
+                            ),
+                        }
+                    )
+                    user_parts.append(_image_url_block(attachment.image))
+                converted.append({"role": "user", "content": user_parts})
+            continue
+        if isinstance(message, ToolResultMessage):
+            raise ConfigError(
+                "Tool result message has no preceding assistant tool call"
+            )
+        raise ConfigError(f"Unsupported message type {type(message).__qualname__}")
+    return converted
+
+
+def wire_projection(
+    context: Context, *, profile: CompatProfile | None, inline_tool_images: bool
+) -> list[dict[str, Any]] | None:
+    """Project the message history into its exact OpenAI wire shape.
+
+    This is the same conversion :func:`build_request_body` applies, exposed
+    so callers such as prefix-cache hashing can reason about the bytes the
+    backend receives. Images carry data URLs whose rendering depends on the
+    protocol mode and on synthetic batch-attachment messages, so a history
+    containing any image has no stable projection and yields ``None``.
 
     Args:
-        message: A :class:`~agent_core.ai.types.Message`.
-        profile: The compat profile, or ``None`` for plain OpenAI behaviour.
+        context: Message history to project. System text and tools are
+            ignored; they belong to the static prefix.
+        profile: Compat profile deciding whether reasoning is replayed.
+        inline_tool_images: Whether tool images stay inside tool messages.
 
     Returns:
-        A JSON-ready mapping. Tool results always carry string content;
-        ``is_error`` is not sent as a field.
+        The wire messages, or ``None`` when the history contains an image.
 
     Raises:
-        ConfigError: If the message type is unknown.
+        ConfigError: If the history is not a valid alternating sequence.
     """
-    if isinstance(message, UserMessage):
-        payload: dict[str, Any] = {"role": "user", "content": message.content}
-        if message.name:
-            payload["name"] = message.name
-        return payload
-    if isinstance(message, AssistantMessage):
-        payload = {"role": "assistant", "content": message.content}
-        if profile is not None and profile.replay_thinking and message.thinking:
-            payload[profile.replay_field] = message.thinking
-        if message.tool_calls:
-            payload["tool_calls"] = [
-                {
-                    "id": call.id,
-                    "type": "function",
-                    "function": {
-                        "name": call.name,
-                        "arguments": call.raw_arguments,
-                    },
-                }
-                for call in message.tool_calls
-            ]
-        return payload
-    if isinstance(message, ToolResultMessage):
-        return {
-            "role": "tool",
-            "tool_call_id": message.tool_call_id,
-            "content": message.content,
-        }
-    raise ConfigError(f"Unsupported message type {type(message).__qualname__}")
+    for message in context.messages:
+        content: InputContent | None = None
+        if isinstance(message, (UserMessage, ToolResultMessage)):
+            content = message.content
+        if content is not None and not isinstance(content, str):
+            if any(True for _ in iter_content_images(content)):
+                return None
+    return _convert_messages(
+        list(context.messages), profile, inline_tool_images=inline_tool_images
+    )
 
 
 def merge_extra_body(
@@ -237,11 +393,7 @@ def build_request_body(
     Raises:
         ConfigError: If the configuration cannot serve this request.
     """
-    validate_history(context.messages)
-    if context.tools and not config.supports_tools:
-        raise ConfigError(
-            f"Model '{config.model}' does not support tools (supports_tools is false)"
-        )
+    validate_chat_request(config, context.messages, has_tools=bool(context.tools))
     profile = get_compat(config.profile) if config.profile is not None else None
     resolved = resolve_reasoning(config, options)
     sampling = resolve_sampling(config, options, resolved.level)
@@ -249,8 +401,13 @@ def build_request_body(
     messages: list[dict[str, Any]] = []
     if context.system:
         messages.append({"role": "system", "content": context.system})
-    for message in context.messages:
-        messages.append(_convert_message(message, profile))
+    messages.extend(
+        _convert_messages(
+            list(context.messages),
+            profile,
+            inline_tool_images=config.api == "vllm-completions",
+        )
+    )
 
     body: dict[str, Any] = {
         "model": config.model,
@@ -659,11 +816,20 @@ def _reasoning_fields(config: ChatModelConfig) -> tuple[str, ...]:
     return _DEFAULT_REASONING_FIELDS
 
 
+_CHAT_ADAPTER = OpenAICompletionsAdapter()
 API_REGISTRY.register(
     APISpec(
         id="openai-completions",
         capability="chat",
         config_cls=ChatModelConfig,
-        adapter=OpenAICompletionsAdapter(),
+        adapter=_CHAT_ADAPTER,
+    )
+)
+API_REGISTRY.register(
+    APISpec(
+        id="vllm-completions",
+        capability="chat",
+        config_cls=ChatModelConfig,
+        adapter=_CHAT_ADAPTER,
     )
 )

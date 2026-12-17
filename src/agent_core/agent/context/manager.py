@@ -8,13 +8,15 @@ attempt), and keeps an optional usage anchor from the last matching request.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import cast
 
 from agent_core.agent.context.compaction import (
     compact,
     current_request_index,
     project_messages,
+    user_text_only,
 )
 from agent_core.agent.context.estimation import HeuristicTokenEstimator, TokenEstimator
 from agent_core.agent.context.types import (
@@ -32,6 +34,11 @@ from agent_core.ai.types import (
     Message,
     ToolDefinition,
     Usage,
+    UserMessage,
+)
+from agent_core.ai.utils.multimodal import (
+    images_over_request_limit,
+    iter_message_images,
 )
 from agent_core.ai.utils.serialize import (
     canonical_json,
@@ -69,6 +76,21 @@ class _Feedback:
         self.manager._record_response(self, message)
 
 
+def _detect_protocol(stream_fn: object) -> str | None:
+    """Infer a chat API id from a BoundModel-like stream function."""
+    ref = getattr(stream_fn, "ref", None)
+    client = getattr(stream_fn, "client", None)
+    resolve = getattr(client, "resolve", None)
+    if ref is None or not callable(resolve):
+        return None
+    try:
+        config = getattr(resolve(ref), "config", None)
+    except Exception:
+        return None
+    api = getattr(config, "api", None)
+    return api if isinstance(api, str) else None
+
+
 class ContextManager:
     """Manage prompt projection, compaction and estimates for one session.
 
@@ -97,6 +119,7 @@ class ContextManager:
         summarize_template: str,
         update_summary_template: str,
         estimator: TokenEstimator | None = None,
+        protocol: str | None = None,
         replay_thinking: bool = False,
         namespace: str | None = None,
         prefix_hash: str | None = None,
@@ -107,7 +130,10 @@ class ContextManager:
         self._stream_fn = stream_fn
         self._summarize_template = summarize_template
         self._update_summary_template = update_summary_template
-        self.estimator: TokenEstimator = estimator or HeuristicTokenEstimator()
+        self.protocol = protocol or _detect_protocol(stream_fn)
+        self.estimator: TokenEstimator = estimator or HeuristicTokenEstimator(
+            api=self.protocol or "openai-completions"
+        )
         self.replay_thinking = replay_thinking
         self.namespace = namespace
         self._explicit_prefix_hash = prefix_hash
@@ -224,6 +250,23 @@ class ContextManager:
             and serialized[: len(anchor.projection)] == anchor.projection
         ):
             tail = projected[len(anchor.projection) :]
+            batch_estimate = getattr(self.estimator, "estimate_messages", None)
+            if callable(batch_estimate):
+                return anchor.input_tokens + cast(Callable[..., int], batch_estimate)(
+                    tail, replay_thinking=self.replay_thinking
+                )
+            # A custom estimator without sequence support cannot account for
+            # batch attachment overhead. Re-estimate when images are present
+            # rather than double-counting the anchored prefix's images.
+            if any(iter_message_images(tail)):
+                return self.estimator.estimate_context(
+                    Context(
+                        messages=list(projected),
+                        system=context.system,
+                        tools=list(context.tools),
+                    ),
+                    replay_thinking=self.replay_thinking,
+                )
             return anchor.input_tokens + sum(
                 self.estimator.estimate_message(
                     message, replay_thinking=self.replay_thinking
@@ -296,12 +339,13 @@ class ContextManager:
     def _base_request_fits(
         self, *, context: Context, history: Sequence[Message]
     ) -> None:
-        """Reject requests whose static prefix plus current user cannot fit."""
+        """Reject requests whose static prefix plus current user text cannot fit."""
         user_index = current_request_index(history)
-        current_user: Message | None = (
-            history[user_index] if user_index is not None else None
-        )
-        messages = [current_user] if current_user is not None else []
+        messages: list[Message] = []
+        if user_index is not None:
+            user = user_text_only(cast(UserMessage, history[user_index]))
+            if user is not None:
+                messages.append(user)
         estimate = self.estimator.estimate_context(
             Context(
                 messages=messages,
@@ -343,7 +387,8 @@ class ContextManager:
             ContextBudgetError: If the static prefix and current request
                 cannot fit the window.
             CompactionError: If forced or needed compaction cannot produce a
-                shorter valid context within budget.
+                valid context within budget that reduces tokens or resolves
+                an image-limit violation.
             ConfigError: If the history violates tool pairing rules.
         """
         del turn  # The manager's state is per history; turn labels belong to events.
@@ -362,7 +407,8 @@ class ContextManager:
         over_budget = (
             estimate + self.budget.reserved_output_tokens > self.budget.context_window
         )
-        if not force and not over_budget:
+        over_image_limit = images_over_request_limit(projected)
+        if not force and not over_budget and not over_image_limit:
             return self._make_prepared(
                 context=context,
                 projected=projected,
@@ -373,7 +419,10 @@ class ContextManager:
             )
 
         self._base_request_fits(context=context, history=history)
-        trigger = "context_recovery" if force else "window_pressure"
+        if force:
+            trigger = "context_recovery"
+        else:
+            trigger = "image_pressure" if over_image_limit else "window_pressure"
         new_checkpoint, record = await compact(
             history=history,
             checkpoint=self._checkpoint,
@@ -388,8 +437,7 @@ class ContextManager:
             update_summary_template=self._update_summary_template,
             trigger_reason=trigger,
         )
-        # Commit only after the summary request validated, shortened the
-        # projection and fit the window.
+        # Commit only after the new projection passes compaction validation.
         self._checkpoint = new_checkpoint
         self._anchor = None
         projected, serialized = self._current_projection(history)

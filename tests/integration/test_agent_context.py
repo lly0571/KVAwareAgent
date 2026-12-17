@@ -33,10 +33,12 @@ from agent_core.agent.context import (
 from agent_core.ai import (
     AssistantMessage,
     Context,
+    InputContent,
     ModelRef,
     RequestOptions,
     ToolResultMessage,
     UserMessage,
+    extract_text,
 )
 from agent_core.ai.utils.serialize import validate_history
 from kvagent.prompts import build_prompt, load_template
@@ -74,7 +76,7 @@ async def test_local_model_reads_compacts_and_answers_with_random_fact(
     real_read = create_read_tool(tmp_path)
     read_calls = 0
 
-    async def read_once(arguments: dict[str, object]) -> str:
+    async def read_once(arguments: dict[str, object]) -> InputContent:
         nonlocal read_calls
         read_calls += 1
         if read_calls > 1:
@@ -91,6 +93,8 @@ async def test_local_model_reads_compacts_and_answers_with_random_fact(
             concurrency_safe=True,
         )
     ]
+    config = client.resolve(FAST).config
+    protocol = getattr(config, "api", "openai-completions")
     prompt = build_prompt(
         preset="readonly",
         tools=tools,
@@ -98,7 +102,7 @@ async def test_local_model_reads_compacts_and_answers_with_random_fact(
         model_name="Qwen4-35B-A3B-NVFP4",
         provider_id="local-chat",
         model_id="fast",
-        protocol="openai-completions",
+        protocol=protocol,
         profile="qwen4-reasoning-effort",
         reasoning="off",
         include_project_instructions=False,
@@ -190,14 +194,16 @@ async def test_local_model_reads_compacts_and_answers_with_random_fact(
     assert final_context.system == prompt.system_text
     assert final_context.tools == [tool.definition for tool in tools]
     assert isinstance(final_context.messages[0], UserMessage)
-    assert final_context.messages[0].content.startswith(SUMMARY_START)
-    assert fact in final_context.messages[0].content
+    summary_text = extract_text(final_context.messages[0].content)
+    assert summary_text.startswith(SUMMARY_START)
+    assert fact in summary_text
     assert any(
-        isinstance(message, UserMessage) and "facts.txt" in message.content
+        isinstance(message, UserMessage)
+        and "facts.txt" in extract_text(message.content)
         for message in final_context.messages
     )
     assert not any(
-        isinstance(message, ToolResultMessage) and fact in message.content
+        isinstance(message, ToolResultMessage) and fact in extract_text(message.content)
         for message in final_context.messages
     )
     assert not any(
@@ -256,13 +262,16 @@ async def test_local_model_rolls_two_facts_into_one_checkpoint(client, require):
     assert result.turns == 1
     first, second, final = [ctx for ctx, _ in requests]
     assert first.system == initial and second.system == update
-    assert room in first.messages[0].content and shelf not in first.messages[0].content
-    assert room in second.messages[0].content and shelf in second.messages[0].content
-    assert second.messages[0].content.count(filler) == 1
+    first_text = extract_text(first.messages[0].content)
+    second_text = extract_text(second.messages[0].content)
+    final_text = extract_text(final.messages[0].content)
+    assert room in first_text and shelf not in first_text
+    assert room in second_text and shelf in second_text
+    assert second_text.count(filler) == 1
     assert final.messages[1:] == [question]
-    assert final.messages[0].content.startswith(SUMMARY_START)
+    assert final_text.startswith(SUMMARY_START)
     assert manager.checkpoint is not None and manager.checkpoint.version == 1
     assert result.final_message is not None
     for code in (room, shelf):
-        assert code in final.messages[0].content
+        assert code in final_text
         assert code in result.final_message.content

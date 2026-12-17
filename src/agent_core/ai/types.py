@@ -14,11 +14,21 @@ Module contents:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from agent_core.ai.images import (
+    MAX_IMAGE_BASE64_BYTES,
+    MAX_SOURCE_BYTES,
+    SUPPORTED_MIME_TYPES,
+    ImageFormatError,
+    image_base64_size,
+    prepare_image,
+    sniff_image,
+)
 
 Role = Literal["system", "user", "assistant", "tool"]
 """Role of a message in the conversation."""
@@ -83,6 +93,226 @@ class Usage:
 
 
 @dataclass(frozen=True)
+class TextContent:
+    """One ordered text block inside a user or tool-result message.
+
+    Attributes:
+        text: Text at this position in the block sequence.
+    """
+
+    text: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.text, str):
+            raise TypeError("TextContent.text must be a string")
+
+
+@dataclass(frozen=True)
+class ImageContent:
+    """One normalized image block with content-derived metadata.
+
+    Construction validates the declared MIME type and dimensions against the
+    actual image header. The raw bytes are excluded from ``repr`` and must
+    never be stringified into logs, history or tool results.
+
+    Attributes:
+        data: Normalized PNG or JPEG bytes.
+        mime_type: MIME type derived from the image bytes.
+        width: Pixel width of the normalized image.
+        height: Pixel height of the normalized image.
+    """
+
+    data: bytes = field(repr=False)
+    mime_type: str
+    width: int
+    height: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.data, bytes):
+            raise TypeError("ImageContent.data must be bytes")
+        if not self.data:
+            raise ImageFormatError("Image data is empty")
+        if len(self.data) > MAX_SOURCE_BYTES:
+            raise ImageFormatError("Image data exceeds the 16 MiB limit")
+        if image_base64_size(self.data) > MAX_IMAGE_BASE64_BYTES:
+            raise ImageFormatError(
+                "Image base64 payload exceeds the 4.5 MiB single-image limit"
+            )
+        if not isinstance(self.mime_type, str):
+            raise TypeError("ImageContent.mime_type must be a string")
+        if self.mime_type not in SUPPORTED_MIME_TYPES:
+            raise ImageFormatError(f"Unsupported image MIME type {self.mime_type!r}")
+        for name, value in (("width", self.width), ("height", self.height)):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"ImageContent.{name} must be a positive integer")
+        detected = sniff_image(self.data)
+        if (
+            detected.mime_type != self.mime_type
+            or detected.width != self.width
+            or detected.height != self.height
+        ):
+            raise ImageFormatError(
+                "Image metadata does not match the actual image bytes: "
+                f"declared {self.mime_type} {self.width}x{self.height}, "
+                f"detected {detected.mime_type} "
+                f"{detected.width}x{detected.height}"
+            )
+
+    @property
+    def bytes(self) -> bytes:
+        """Alias of :attr:`data` for callers that name the raw field bytes."""
+        return self.data
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes,
+        *,
+        mime_type: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> ImageContent:
+        """Decode and normalize caller-provided image bytes once.
+
+        Pillow is imported only when this method is called. The source bytes
+        are validated and normalized to PNG/JPEG, with EXIF orientation
+        applied, metadata removed, the long edge bounded and the base64
+        payload capped.
+
+        Args:
+            data: Complete source image bytes. Paths and URLs are rejected.
+            mime_type: Optional declared source MIME type to verify.
+            width: Optional declared source pixel width to verify.
+            height: Optional declared source pixel height to verify.
+
+        Returns:
+            A normalized immutable image block.
+
+        Raises:
+            TypeError: If ``data`` is not bytes or a declared field has the
+                wrong type.
+            ImageFormatError: If the image is unsupported, corrupt, animated,
+                over a size or pixel limit, or metadata conflicts.
+            ImageDependencyError: If Pillow is not installed.
+        """
+        if not isinstance(data, bytes):
+            raise TypeError("ImageContent.from_bytes expects bytes")
+        prepared = prepare_image(data)
+        if mime_type is not None and mime_type != prepared.source_mime_type:
+            raise ImageFormatError(
+                f"Declared MIME type {mime_type!r} does not match "
+                f"the image bytes ({prepared.source_mime_type})"
+            )
+        if width is not None and (
+            isinstance(width, bool) or not isinstance(width, int)
+        ):
+            raise TypeError("width must be an integer")
+        if height is not None and (
+            isinstance(height, bool) or not isinstance(height, int)
+        ):
+            raise TypeError("height must be an integer")
+        if width is not None and width != prepared.source_width:
+            raise ValueError(
+                f"Declared width {width} does not match the image bytes "
+                f"({prepared.source_width})"
+            )
+        if height is not None and height != prepared.source_height:
+            raise ValueError(
+                f"Declared height {height} does not match the image bytes "
+                f"({prepared.source_height})"
+            )
+        return cls(
+            data=prepared.data,
+            mime_type=prepared.mime_type,
+            width=prepared.width,
+            height=prepared.height,
+        )
+
+
+type ContentBlock = TextContent | ImageContent
+type InputContent = str | tuple[ContentBlock, ...]
+"""Message or tool-result content: plain text or ordered content blocks."""
+
+
+def normalize_input_content(content: object) -> InputContent:
+    """Validate content and freeze block sequences into tuples.
+
+    Args:
+        content: Plain text or a non-empty list/tuple of text and image blocks.
+
+    Returns:
+        The unchanged string or a tuple of validated blocks.
+
+    Raises:
+        TypeError: If ``content`` is not a string or block sequence, or a
+            block has an unknown type.
+        ValueError: If the block sequence is empty.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        if not content:
+            raise ValueError("Content block sequence must not be empty")
+        blocks: list[ContentBlock] = []
+        for block in content:
+            if not isinstance(block, (TextContent, ImageContent)):
+                raise TypeError(
+                    "Content blocks must be TextContent or ImageContent, "
+                    f"got {type(block).__qualname__}"
+                )
+            blocks.append(block)
+        return tuple(blocks)
+    raise TypeError(
+        "Message content must be a string or a sequence of content blocks, "
+        f"got {type(content).__qualname__}"
+    )
+
+
+def iter_content_blocks(content: InputContent) -> Iterator[ContentBlock]:
+    """Yield the text or image blocks of ``content`` in order.
+
+    Args:
+        content: Plain text or a validated tuple of content blocks.
+
+    Yields:
+        :class:`TextContent` or :class:`ImageContent` values. A plain string
+        is yielded as one text block.
+
+    Raises:
+        TypeError: If an unknown block or unnormalized type is encountered.
+    """
+    if isinstance(content, str):
+        yield TextContent(content)
+        return
+    if not isinstance(content, tuple) or not content:
+        raise TypeError("content must be a string or non-empty block tuple")
+    for block in content:
+        if not isinstance(block, (TextContent, ImageContent)):
+            raise TypeError(f"Unsupported content block {type(block).__qualname__}")
+        yield block
+
+
+def extract_text(content: InputContent) -> str:
+    """Return only the text blocks of ``content`` joined by newlines.
+
+    Image blocks are ignored; distinct text blocks stay separated the same
+    way Pi extracts text content for logs and tool messages.
+    """
+    return "\n".join(
+        block.text
+        for block in iter_content_blocks(content)
+        if isinstance(block, TextContent)
+    )
+
+
+def iter_content_images(content: InputContent) -> Iterator[ImageContent]:
+    """Yield image blocks in order, ignoring text blocks."""
+    for block in iter_content_blocks(content):
+        if isinstance(block, ImageContent):
+            yield block
+
+
+@dataclass(frozen=True)
 class ToolDefinition:
     """A tool the model may call.
 
@@ -122,12 +352,15 @@ class UserMessage:
     """A message from the user.
 
     Attributes:
-        content: Message text.
+        content: Plain text or an ordered tuple of text and image blocks.
         name: Optional participant name.
     """
 
-    content: str
+    content: InputContent
     name: str | None = None
+
+    def __post_init__(self) -> None:
+        self.content = normalize_input_content(self.content)
 
 
 @dataclass
@@ -162,14 +395,17 @@ class ToolResultMessage:
     Attributes:
         tool_call_id: The :attr:`ToolCall.id` this result answers.
         tool_name: Name of the tool that produced the result.
-        content: Result text shown to the model.
+        content: Result text or ordered text and image blocks shown to the model.
         is_error: Whether the tool failed; the content then describes why.
     """
 
     tool_call_id: str
     tool_name: str
-    content: str
+    content: InputContent
     is_error: bool = False
+
+    def __post_init__(self) -> None:
+        self.content = normalize_input_content(self.content)
 
 
 Message = UserMessage | AssistantMessage | ToolResultMessage

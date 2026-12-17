@@ -3,7 +3,7 @@
 Compaction never rewrites the original history. It selects a boundary at a
 whole tool unit, asks the same injected chat stream to summarize the
 covered messages with a dedicated template, and commits a checkpoint only
-after the new projection validates, is shorter and fits the window.
+after the new projection validates, fits the budget and relieves pressure.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ from agent_core.agent.context.types import (
     ContextCheckpoint,
 )
 from agent_core.agent.types import StreamFn
-from agent_core.ai.errors import ContextOverflowError
+from agent_core.ai.errors import ConfigError, ContextOverflowError
 from agent_core.ai.events import (
     StreamDone,
     StreamError,
@@ -33,15 +33,31 @@ from agent_core.ai.events import (
     ToolCallEnd,
     ToolCallStart,
 )
+from agent_core.ai.images import (
+    MAX_IMAGES_PER_REQUEST,
+    MAX_REQUEST_BASE64_BYTES,
+)
 from agent_core.ai.types import (
     AssistantMessage,
+    ContentBlock,
     Context,
+    ImageContent,
+    InputContent,
     Message,
     RequestOptions,
+    TextContent,
     ToolDefinition,
     ToolResultMessage,
     Usage,
     UserMessage,
+    extract_text,
+    iter_content_blocks,
+    iter_content_images,
+)
+from agent_core.ai.utils.multimodal import (
+    image_request_totals,
+    images_over_request_limit,
+    validate_image_limits,
 )
 from agent_core.ai.utils.serialize import validate_history
 
@@ -97,21 +113,19 @@ def project_messages(
 
     Returns:
         Deep-copied messages: an optional synthetic summary user message,
-        the current user request when it lies inside the covered range, and
+        the current user text when it lies inside the covered range, and
         the retained raw tail.
     """
     if checkpoint is None:
         return [copy.deepcopy(message) for message in history]
-    projected: list[Message] = [summary_user_message(checkpoint.summary)]
-    user_index = current_request_index(history)
-    if user_index is not None and user_index < checkpoint.covered_until:
-        user = history[user_index]
-        assert isinstance(user, UserMessage)
-        projected.append(copy.deepcopy(user))
-    projected.extend(
-        copy.deepcopy(message) for message in history[checkpoint.covered_until :]
-    )
-    return projected
+    return [
+        summary_user_message(checkpoint.summary),
+        *copy.deepcopy(
+            _tail_messages(
+                history, checkpoint.covered_until, current_request_index(history)
+            )
+        ),
+    ]
 
 
 def _build_units(messages: Sequence[Message], start: int) -> list[_Unit]:
@@ -143,45 +157,190 @@ def _truncate_tool_result(content: str) -> str:
     )
 
 
+def _append_part(parts: list[ContentBlock], part: ContentBlock) -> None:
+    """Append a block, merging adjacent text blocks."""
+    if isinstance(part, TextContent) and parts and isinstance(parts[-1], TextContent):
+        parts[-1] = TextContent(parts[-1].text + part.text)
+    else:
+        parts.append(part)
+
+
+def _append_text(parts: list[ContentBlock], text: str) -> None:
+    if text:
+        _append_part(parts, TextContent(text))
+
+
+def _user_image_label(index: int, image: ImageContent) -> str:
+    return f"[user image {index}: {image.mime_type}, {image.width}x{image.height}]"
+
+
+def _tool_image_label(
+    message: ToolResultMessage, index: int, image: ImageContent
+) -> str:
+    status = "error" if message.is_error else "ok"
+    return (
+        f"[tool_result id={message.tool_call_id} name={message.tool_name} "
+        f"status={status} image {index}: "
+        f"{image.mime_type}, {image.width}x{image.height}]"
+    )
+
+
+def _serialize_user_blocks(
+    message: UserMessage,
+    *,
+    placeholders_only: bool,
+) -> list[ContentBlock]:
+    """Serialize a user message while retaining ordered image positions."""
+    name = f" name={message.name}" if message.name else ""
+    if isinstance(message.content, str):
+        return [TextContent(f"[user{name}]\n{message.content}")]
+    parts: list[ContentBlock] = []
+    _append_text(parts, f"[user{name}]")
+    image_index = 0
+    for block in iter_content_blocks(message.content):
+        if isinstance(block, TextContent):
+            _append_text(parts, f"\n{block.text}")
+            continue
+        image_index += 1
+        label = _user_image_label(image_index, block)
+        if placeholders_only:
+            _append_text(parts, f"\n{label}")
+        else:
+            _append_text(parts, f"\n{label}\n")
+            _append_part(parts, block)
+    return parts
+
+
+def _serialize_tool_result_blocks(
+    message: ToolResultMessage,
+    *,
+    placeholders_only: bool,
+) -> list[ContentBlock]:
+    """Serialize a tool result with status, image labels and bounded text."""
+    status = "error" if message.is_error else "ok"
+    header = (
+        f"[tool_result id={message.tool_call_id} name={message.tool_name} "
+        f"status={status}]"
+    )
+    content: InputContent = message.content
+    if isinstance(content, str):
+        return [TextContent(f"{header}\n{_truncate_tool_result(content)}")]
+    images = list(iter_content_images(content))
+    if not images:
+        return [
+            TextContent(f"{header}\n{_truncate_tool_result(extract_text(content))}")
+        ]
+    parts: list[ContentBlock] = []
+    _append_text(parts, header)
+    total_text = sum(
+        len(block.text)
+        for block in iter_content_blocks(content)
+        if isinstance(block, TextContent)
+    )
+    remaining = SUMMARY_TOOL_RESULT_LIMIT
+    image_index = 0
+    for block in iter_content_blocks(content):
+        if isinstance(block, TextContent):
+            if remaining > 0:
+                kept = block.text[:remaining]
+                remaining -= len(kept)
+                _append_text(parts, f"\n{kept}")
+            continue
+        image_index += 1
+        label = _tool_image_label(message, image_index, block)
+        _append_text(parts, f"\n{label}")
+        if not placeholders_only:
+            _append_text(parts, "\n")
+            _append_part(parts, block)
+    if total_text > SUMMARY_TOOL_RESULT_LIMIT:
+        omitted = total_text - SUMMARY_TOOL_RESULT_LIMIT
+        _append_text(
+            parts,
+            f"\n[truncated: {omitted} of {total_text} characters omitted]",
+        )
+    return parts
+
+
+def _serialize_message_blocks(
+    message: Message,
+    *,
+    placeholders_only: bool = False,
+) -> list[ContentBlock]:
+    """Serialize one message into ordered text/image summary blocks."""
+    if isinstance(message, UserMessage):
+        return _serialize_user_blocks(
+            message,
+            placeholders_only=placeholders_only,
+        )
+    if isinstance(message, AssistantMessage):
+        blocks: list[str] = []
+        if message.content:
+            blocks.append(f"[assistant]\n{message.content}")
+        for call in message.tool_calls:
+            blocks.append(
+                f"[assistant tool_call id={call.id} name={call.name}]\n"
+                f"{call.raw_arguments}"
+            )
+        if not message.content and not message.tool_calls:
+            blocks.append("[assistant]\n")
+        return [TextContent("\n\n".join(blocks))]
+    if isinstance(message, ToolResultMessage):
+        return _serialize_tool_result_blocks(
+            message, placeholders_only=placeholders_only
+        )
+    raise TypeError(f"Unsupported message type {type(message).__qualname__}")
+
+
 def serialize_for_summary(messages: Sequence[Message]) -> str:
     """Serialize messages as role-marked text for the summary prompt.
 
     Hidden reasoning is omitted. Tool results keep status, names, arguments
     and at most 2,000 characters with an explicit truncation marker.
     """
-    blocks: list[str] = []
-    for message in messages:
-        if isinstance(message, UserMessage):
-            name = f" name={message.name}" if message.name else ""
-            blocks.append(f"[user{name}]\n{message.content}")
-        elif isinstance(message, AssistantMessage):
-            if message.content:
-                blocks.append(f"[assistant]\n{message.content}")
-            for call in message.tool_calls:
-                arguments = call.raw_arguments
-                blocks.append(
-                    f"[assistant tool_call id={call.id} name={call.name}]\n{arguments}"
-                )
-            if not message.content and not message.tool_calls:
-                blocks.append("[assistant]\n")
-        elif isinstance(message, ToolResultMessage):
-            status = "error" if message.is_error else "ok"
-            blocks.append(
-                f"[tool_result id={message.tool_call_id} name={message.tool_name} "
-                f"status={status}]\n{_truncate_tool_result(message.content)}"
-            )
+    messages_list = list(messages)
+    blocks = [
+        extract_text(tuple(_serialize_message_blocks(message, placeholders_only=True)))
+        for message in messages_list
+    ]
     return "\n\n".join(blocks)
+
+
+def _unit_summary_blocks(
+    history: Sequence[Message], unit: _Unit
+) -> tuple[ContentBlock, ...]:
+    """Build one indivisible summary unit's ordered blocks."""
+    parts: list[ContentBlock] = []
+    for offset, message in enumerate(history[unit.start : unit.end]):
+        if offset:
+            _append_text(parts, "\n\n")
+        for block in _serialize_message_blocks(message):
+            _append_part(parts, block)
+    return tuple(parts)
+
+
+def user_text_only(user: UserMessage) -> UserMessage | None:
+    """Keep the current user's text and name after its images are summarized."""
+    if isinstance(user.content, str):
+        return user
+    text = tuple(block for block in user.content if isinstance(block, TextContent))
+    if len(text) == len(user.content):
+        return user
+    if not text:
+        return None
+    return UserMessage(content=extract_text(text), name=user.name)
 
 
 def _tail_messages(
     history: Sequence[Message], boundary: int, user_index: int | None
 ) -> list[Message]:
-    """Messages retained after ``boundary`` with the current user preserved."""
+    """Retain the raw tail and the text of any covered current user request."""
     tail: list[Message] = []
     if user_index is not None and user_index < boundary:
         user = history[user_index]
         assert isinstance(user, UserMessage)
-        tail.append(user)
+        text_message = user_text_only(user)
+        if text_message is not None:
+            tail.append(text_message)
     tail.extend(history[boundary:])
     return tail
 
@@ -198,13 +357,19 @@ def _choose_boundary(
 ) -> int:
     """Keep the unit crossing the recent target if the main request fits.
 
-    Walk the tail once. The latest user request costs tokens even when its
-    original position is in the summarized prefix. At least one other unit
-    must be removed, including during forced recovery.
+    Reserve the latest user's text even when its original position is in
+    the summarized prefix. Count its images only if that unit stays raw.
     """
     if not units:
         raise CompactionError("No compactable messages remain in the history")
-    first_removable = 1 if units[0].start == user_index else 0
+    first = history[units[0].start]
+    first_removable = (
+        1
+        if units[0].start == user_index
+        and isinstance(first, UserMessage)
+        and not any(iter_content_images(first.content))
+        else 0
+    )
     if first_removable == len(units):
         raise CompactionError("No complete message unit can be compacted")
     minimum_cut = units[first_removable].end
@@ -212,11 +377,17 @@ def _choose_boundary(
     available = budget.available_input_tokens
     reserve = min(budget.summary_max_tokens, max(1, available // 4))
     limit = available - static_tokens - reserve
-    retained = 0
+    retained_images = 0
+    retained_image_bytes = 0
+    batch_estimate = getattr(estimator, "estimate_messages", None)
+    user_text_tokens = 0
     if user_index is not None:
-        retained = estimator.estimate_message(
-            history[user_index], replay_thinking=replay_thinking
-        )
+        current_user = user_text_only(cast(UserMessage, history[user_index]))
+        if current_user is not None:
+            user_text_tokens = estimator.estimate_message(
+                current_user, replay_thinking=replay_thinking
+            )
+    retained = user_text_tokens
     if retained > limit:
         raise CompactionError(
             "No retained tail fits the context window together with a summary"
@@ -226,16 +397,32 @@ def _choose_boundary(
     for unit in reversed(units):
         if unit.start < minimum_cut:
             break
-        if unit.start != user_index:
-            if retained >= budget.keep_recent_tokens:
-                break
+        current = unit.start == user_index
+        if not current and retained >= budget.keep_recent_tokens:
+            break
+        unit_messages = history[unit.start : unit.end]
+        if callable(batch_estimate):
+            cost = cast(Callable[..., int], batch_estimate)(
+                unit_messages, replay_thinking=replay_thinking
+            )
+        else:
             cost = sum(
                 estimator.estimate_message(message, replay_thinking=replay_thinking)
-                for message in history[unit.start : unit.end]
+                for message in unit_messages
             )
-            if retained + cost > limit:
-                break
-            retained += cost
+        if current:
+            cost -= user_text_tokens
+        if retained + cost > limit:
+            break
+        unit_images, unit_image_bytes = image_request_totals(unit_messages)
+        if (
+            retained_images + unit_images > MAX_IMAGES_PER_REQUEST
+            or retained_image_bytes + unit_image_bytes > MAX_REQUEST_BASE64_BYTES
+        ):
+            break
+        retained += cost
+        retained_images += unit_images
+        retained_image_bytes += unit_image_bytes
         boundary = unit.start
     return boundary
 
@@ -300,8 +487,26 @@ async def _consume_summary(
     return message
 
 
+def _compose_summary_content(
+    header: str,
+    unit_blocks: Sequence[Sequence[ContentBlock]],
+    start: int,
+    end: int,
+) -> InputContent:
+    """Compose a summary user message from the header and selected units."""
+    parts: list[ContentBlock] = []
+    _append_text(parts, header)
+    for index in range(start, end):
+        _append_text(parts, "\n\n")
+        for block in unit_blocks[index]:
+            _append_part(parts, block)
+    if not parts or all(isinstance(part, TextContent) for part in parts):
+        return extract_text(tuple(parts))
+    return tuple(parts)
+
+
 def _summary_chunk(
-    blocks: Sequence[str],
+    blocks: Sequence[Sequence[ContentBlock]],
     start: int,
     limit: int,
     *,
@@ -317,8 +522,13 @@ def _summary_chunk(
         header = f"Existing summary:\n\n{previous}\n\nNew conversation to merge:\n\n"
 
     def request(end: int) -> Context | None:
-        payload = header + "\n\n".join(blocks[start:end])
-        context = Context(system=template, messages=[UserMessage(content=payload)])
+        content = _compose_summary_content(header, blocks, start, end)
+        message = UserMessage(content=content)
+        try:
+            validate_image_limits([message])
+        except ConfigError:
+            return None
+        context = Context(system=template, messages=[message])
         if estimator.estimate_context(context, replay_thinking=False) <= input_limit:
             return context
         return None
@@ -365,7 +575,7 @@ def _total_usage(reports: Sequence[Usage]) -> Usage:
 
 
 async def _summarize(
-    blocks: Sequence[str],
+    blocks: Sequence[Sequence[ContentBlock]],
     *,
     previous: str | None,
     budget: ContextBudget,
@@ -449,7 +659,7 @@ async def compact(
         The new checkpoint and its observable compaction record.
 
     Raises:
-        CompactionError: If no valid shorter context could be produced.
+        CompactionError: If the new context is invalid or relieves no pressure.
     """
     validate_history(list(history))
     start = 0 if checkpoint is None else checkpoint.covered_until
@@ -474,9 +684,7 @@ async def compact(
         replay_thinking=replay_thinking,
     )
     blocks = [
-        serialize_for_summary(history[unit.start : unit.end])
-        for unit in units
-        if unit.end <= boundary
+        _unit_summary_blocks(history, unit) for unit in units if unit.end <= boundary
     ]
     summary, usage, duration_ms = await _summarize(
         blocks,
@@ -492,11 +700,17 @@ async def compact(
         *_tail_messages(history, boundary, user_index),
     ]
     validate_history(new_messages)
+    try:
+        validate_image_limits(new_messages)
+    except ConfigError as exc:
+        raise CompactionError(
+            f"Compacted context cannot be sent: {exc}; keeping the old checkpoint"
+        ) from exc
     tokens_after = estimator.estimate_context(
         Context(messages=new_messages, system=system, tools=list(tools)),
         replay_thinking=replay_thinking,
     )
-    if tokens_after >= tokens_before:
+    if tokens_after >= tokens_before and not images_over_request_limit(old_projection):
         raise CompactionError(
             "Compaction did not shorten the input; keeping the old checkpoint"
         )

@@ -16,6 +16,7 @@ import pytest
 from agent_core.agent import AgentTool, RunStopReason, agent_loop
 from agent_core.ai import (
     AIClient,
+    InputContent,
     ModelCatalog,
     ModelRef,
     ToolResultMessage,
@@ -58,7 +59,9 @@ async def _no_sleep(_seconds: float) -> None:
 
 
 async def _call(tool: AgentTool, arguments: dict[str, Any]) -> str:
-    return await tool.execute(arguments)
+    result = await tool.execute(arguments)
+    assert isinstance(result, str)
+    return result
 
 
 def make_client(scripts: dict[str, Any]):
@@ -273,6 +276,7 @@ async def test_rg_glob_filter(workspace: Path):
         "a.py:1: needle py"
     )
     result = await tool.execute({"pattern": "needle"})
+    assert isinstance(result, str)
     assert sorted(result.split("\n")) == [
         "a.py:1: needle py",
         "a.txt:1: needle txt",
@@ -306,6 +310,7 @@ async def test_rg_match_limit_across_files(workspace: Path):
     tool = create_grep_tool(workspace, rg_path=RG_PATH)
     assert tool is not None
     result = await tool.execute({"pattern": "hit", "limit": 2})
+    assert isinstance(result, str)
     lines, _, notice = result.partition("\n\n[")
     assert len(lines.split("\n")) == 2
     assert "2 matches limit reached" in notice
@@ -531,7 +536,7 @@ async def test_tools_execute_only_after_previous_stream_closed(workspace: Path):
     def wrap(tool: AgentTool) -> AgentTool:
         original = tool.execute
 
-        async def spy(arguments: dict[str, Any]) -> str:
+        async def spy(arguments: dict[str, Any]) -> InputContent:
             observed.append(closed_streams)
             return await original(arguments)
 
@@ -563,6 +568,7 @@ async def test_match_survives_oversized_leading_context(workspace: Path):
     tool = create_grep_tool(workspace, rg_path=RG_PATH)
     assert tool is not None
     result = await tool.execute({"pattern": "needle", "context": 120})
+    assert isinstance(result, str)
     assert "large.txt:121: needle" in result
     assert "byte limit" in result
     assert "No matches" not in result

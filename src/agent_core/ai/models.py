@@ -131,6 +131,9 @@ class ChatModelConfig(ModelConfigBase):
             defaults to backend fields. ``None`` uses plain OpenAI behaviour
             and forbids reasoning overrides.
         supports_tools: Whether tool definitions may be sent.
+        supports_images: Whether user and tool-result messages may contain
+            image blocks. Declared explicitly per deployment; never inferred
+            from the model name or selected API protocol.
         stream_usage: Whether to request usage in the final stream chunk.
         temperature: Default sampling temperature.
         top_p: Default nucleus sampling value.
@@ -143,6 +146,7 @@ class ChatModelConfig(ModelConfigBase):
 
     profile: str | None = None
     supports_tools: bool = True
+    supports_images: bool = False
     stream_usage: bool = True
     temperature: float | None = Field(default=None, ge=0)
     top_p: float | None = Field(default=None, gt=0, le=1)

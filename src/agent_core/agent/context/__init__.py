@@ -10,6 +10,7 @@ from agent_core.agent.context.compaction import (
 from agent_core.agent.context.estimation import (
     HeuristicTokenEstimator,
     TokenEstimator,
+    estimate_image_tokens,
     estimate_text_tokens,
 )
 from agent_core.agent.context.manager import ContextManager
@@ -41,6 +42,7 @@ __all__ = [
     "PreparedContext",
     "TokenEstimator",
     "compact",
+    "estimate_image_tokens",
     "estimate_text_tokens",
     "project_messages",
     "summary_user_message",

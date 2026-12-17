@@ -671,10 +671,13 @@ def test_first_compaction_preserves_history_and_tool_pairs():
         assert prepared.checkpoint.usage.input_tokens == 10
         assert prepared.checkpoint.usage.output_tokens == 7
         assert prepared.checkpoint.usage.duration_ms is not None
-        assert prepared.messages[0].content.startswith(SUMMARY_START)
-        assert prepared.messages[0].content.endswith(SUMMARY_END)
+        summary = prepared.messages[0]
+        assert isinstance(summary, UserMessage)
+        assert isinstance(summary.content, str)
+        assert summary.content.startswith(SUMMARY_START)
+        assert summary.content.endswith(SUMMARY_END)
         validate_history(list(prepared.messages))
-        assert "Goal: keep the room number" in prepared.messages[0].content
+        assert "Goal: keep the room number" in summary.content
         current_users = [
             message
             for message in prepared.messages
@@ -701,11 +704,14 @@ def test_first_compaction_preserves_history_and_tool_pairs():
         assert summary_call.tools == []
         assert summary_call.system == "SUMMARIZE TEMPLATE"
         assert len(summary_call.messages) == 1
-        assert "U0" in summary_call.messages[0].content
+        summary_input = summary_call.messages[0]
+        assert isinstance(summary_input, UserMessage)
+        assert isinstance(summary_input.content, str)
+        assert "U0" in summary_input.content
         assert "hello" not in "".join(
             message.content
             for message in summary_call.messages
-            if isinstance(message, UserMessage)
+            if isinstance(message, UserMessage) and isinstance(message.content, str)
         )
         # A second prepare with the unchanged history reuses the checkpoint.
         again = await manager.prepare(

@@ -18,6 +18,7 @@ from agent_core.ai import (
     ToolResultMessage,
     UserMessage,
 )
+from agent_core.ai.images import image_processing_available
 from agent_core.ai.providers.faux import FauxChatScript, FauxProvider
 from kvagent.tools import _file_pages
 from kvagent.tools.coding._workspace import WorkspacePathError
@@ -43,7 +44,9 @@ async def _no_sleep(_seconds: float) -> None:
 
 
 async def _call(tool: AgentTool, arguments: dict[str, Any]) -> str:
-    return await tool.execute(arguments)
+    result = await tool.execute(arguments)
+    assert isinstance(result, str)
+    return result
 
 
 def make_client(scripts: dict[str, Any]):
@@ -101,7 +104,7 @@ async def test_line_limit_truncates_at_two_thousand_lines(workspace: Path):
     lines = [f"line {index:05d}" for index in range(2500)]
     (workspace / "big.txt").write_text("\n".join(lines), encoding="utf-8")
     tool = create_read_tool(workspace)
-    result = await tool.execute({"path": "big.txt"})
+    result = await _call(tool, {"path": "big.txt"})
     content, _, notice = result.partition("\n\n")
     assert len(content.split("\n")) == 2000
     assert notice == ("[Showing lines 1-2000 of 2500. Use offset=2001 to continue.]")
@@ -112,7 +115,7 @@ async def test_byte_limit_truncates_at_fifty_kib_on_line_boundary(workspace: Pat
     lines = ["x" * 100 for _ in range(600)]
     (workspace / "wide.txt").write_text("\n".join(lines), encoding="utf-8")
     tool = create_read_tool(workspace)
-    result = await tool.execute({"path": "wide.txt"})
+    result = await _call(tool, {"path": "wide.txt"})
     content, _, notice = result.partition("\n\n")
     shown = content.split("\n")
     assert len(shown) == 506
@@ -127,7 +130,7 @@ async def test_multibyte_lines_never_split_mid_character(workspace: Path):
     lines = ["中" * 50 for _ in range(400)]  # 150 UTF-8 bytes per line
     (workspace / "cjk.txt").write_text("\n".join(lines), encoding="utf-8")
     tool = create_read_tool(workspace)
-    result = await tool.execute({"path": "cjk.txt"})
+    result = await _call(tool, {"path": "cjk.txt"})
     content, _, notice = result.partition("\n\n")
     shown = content.split("\n")
     assert all(line == "中" * 50 for line in shown)
@@ -140,7 +143,7 @@ async def test_multibyte_lines_never_split_mid_character(workspace: Path):
 async def test_first_line_over_byte_limit_avoids_repeat_hint(workspace: Path):
     (workspace / "long.txt").write_text("y" * 60000, encoding="utf-8")
     tool = create_read_tool(workspace)
-    result = await tool.execute({"path": "long.txt"})
+    result = await _call(tool, {"path": "long.txt"})
     assert result.startswith("[Line 1 is 58.6KB, exceeds the 50.0KB limit.")
     assert "offset=" not in result
 
@@ -333,7 +336,13 @@ async def test_tool_definition_snapshot_matches_pi_spelling(workspace: Path):
     assert definition.name == "read"
     assert "2000 lines" in definition.description
     assert "50KB" in definition.description
-    assert "image" not in definition.description.lower()
+    if image_processing_available():
+        assert "image" in definition.description.lower()
+        assert "offset and limit apply only to text" in definition.description.lower()
+    else:
+        assert "image" not in definition.description.lower()
+    text_only = create_read_tool(workspace, supports_images=False)
+    assert "image" not in text_only.definition.description.lower()
     parameters = definition.parameters
     assert parameters["required"] == ["path"]
     assert parameters["additionalProperties"] is False

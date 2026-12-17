@@ -4,7 +4,7 @@
 
 AI Layer 为媒体写稿助手和 KVAwareAgent 提供同一套模型目录、Provider 工厂和协议适配器。调用者通过 **Provider 实例 ID 和模型配置 ID** 选定一条配置。模型层按配置中的后端模型名发送请求。[路由层](07-routing.md)决定选哪一个服务、何时放行以及失败后是否切换。
 
-当前已实现 Chat、Embedding、Rerank 和 Decision。ASR 和 TTS 后续接入。[Agent Core](02-agent-core.md) 的循环只依赖 Chat 流。检索工具可以直接调用 Embedding 和 Rerank，媒体应用也可以独立调用 Decision，无需启动 Agent。
+当前已实现 Chat、Embedding、Rerank 和 Decision。Chat 用户消息与工具结果支持有序文本/图片块；ASR 和 TTS 后续接入。[Agent Core](02-agent-core.md) 的循环只依赖 Chat 流。检索工具可以直接调用 Embedding 和 Rerank，媒体应用也可以独立调用 Decision，无需启动 Agent。
 
 ## 1. 模块与依赖
 
@@ -49,6 +49,7 @@ providers:
         context_window: 32768
         max_output_tokens: 4096
         supports_tools: true
+        supports_images: true
         reasoning:
           supported: ["off", "low", "high", "xhigh"]
           default: "high"
@@ -73,6 +74,7 @@ providers:
 | `api` | 调用能力 | 配置类型 | 状态 |
 |---|---|---|---|
 | `openai-completions` | Chat | `ChatModelConfig` | 已实现 |
+| `vllm-completions` | Chat | `ChatModelConfig` | 已实现，工具结果内联图片 |
 | `openai-embeddings` | Embedding | `EmbeddingModelConfig` | 已实现 |
 | `jina-rerank` | Rerank | `RerankModelConfig` | 已实现 |
 | `typesafe-system-one` | Decision | `DecisionModelConfig` | 已实现 |
@@ -83,7 +85,20 @@ providers:
 
 Provider 类型同样查表：`openai-compatible`（SDK 客户端，`base_url` + 可选 `api_key_env`）、`jina`、`typesafe` 与 `faux`。缺少 `api_key_env` 指定的环境变量时构造 Provider 报 `AuthenticationError`；两者都未配置时按本地无密钥服务处理。
 
-工具调用、推理档位等特性取决于具体模型和部署，仍由模型配置或兼容配置声明。`extra_body` 随模型保存，`temperature / top_p / top_k` 是 Chat 模型默认采样配置。向量维度（`dimensions`）、查询/文档指令（`query_instruction / document_instruction`）与批大小只出现在 Embedding 配置中，`max_documents` 只出现在 Rerank 配置中，`supports_instructions` 只出现在 Decision 配置中。单次调用通过 `RequestOptions` 覆盖允许的参数，`None` 表示沿用默认，显式零值保留，且不能修改目录里的原始配置。
+工具调用、图片输入、推理档位等特性取决于具体模型和部署，仍由模型配置或兼容配置声明。`supports_tools` 与 `supports_images` 是两个独立开关，均不按模型名推断；`vllm-completions` 只选择工具图片的发送格式，不会自动开启图片能力。`extra_body` 随模型保存，`temperature / top_p / top_k` 是 Chat 模型默认采样配置。向量维度（`dimensions`）、查询/文档指令（`query_instruction / document_instruction`）与批大小只出现在 Embedding 配置中，`max_documents` 只出现在 Rerank 配置中，`supports_instructions` 只出现在 Decision 配置中。单次调用通过 `RequestOptions` 覆盖允许的参数，`None` 表示沿用默认，显式零值保留，且不能修改目录里的原始配置。
+
+### 图片消息与工具图片
+
+`UserMessage.content` 与 `ToolResultMessage.content` 接受 `str` 或固定的 `tuple[TextContent | ImageContent, ...]`。块序列空、块类型未知或类型错误在构造时失败；`ImageContent.from_bytes` 只接收图片字节，用可选的 `vision` 依赖组中的 Pillow 解码一次，校正 EXIF 方向、去元数据、限制长边和单张 base64 负载，输出 PNG 或 JPEG。数据字段不进入 `repr`，序列化只保存摘要，不保存原始字节。无 Pillow 时目录加载和纯文本调用不受影响。
+
+模型能力不足时，两种 Chat API 和 Faux 在请求前统一返回 `CapabilityError`，不静默删图、不消费重试或 Faux 脚本。每个请求最多 8 张图，合计 base64 负载不超过 16 MiB；超限和历史非法都在零网络请求时报告 `ConfigError`。
+
+| 模型 `api` | `role=tool` 中的图片 | 额外消息 |
+|---|---|---|
+| `openai-completions` | 工具结果只含文本，图片位置写批次内稳定的附件序号；批末有图时追加一条仅存在于 HTTP 请求的合成 User 消息，逐图标注结果序号、附件序号和工具来源，不复制工具自由文本 | 每个含图批次恰好一条 |
+| `vllm-completions` | 含图工具结果直接使用与 User 相同的 `text` / `image_url` 块，纯图只含 `image_url`；保留原 `tool_call_id` | 无 |
+
+两种方式只在发请求时生成 `data:<mime>;base64,...`，发送顺序保持助手调用顺序、纯文本结果字符串形状、reasoning 回放和原调用 ID。服务拒绝样式时沿用现有错误分类，禁止自动切换协议或丢图重发。Agent Core 与 `read` 不判断服务类型。
 
 ## 3. Reasoning 与开源模型适配
 

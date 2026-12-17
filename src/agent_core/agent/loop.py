@@ -65,11 +65,13 @@ from agent_core.ai.events import ToolCallStart as AIToolCallStart
 from agent_core.ai.types import (
     AssistantMessage,
     Context,
+    InputContent,
     Message,
     RequestOptions,
     ToolCall,
     ToolDefinition,
     ToolResultMessage,
+    normalize_input_content,
 )
 from agent_core.ai.utils.serialize import validate_history
 
@@ -299,7 +301,13 @@ async def _run_tool_call(call: ToolCall, runtime: _ToolRuntime) -> ToolResultMes
     except Exception as exc:
         detail = str(exc) or type(exc).__name__
         return _error_result(call, f"Tool {call.name!r} failed: {detail}")
-    content = output if isinstance(output, str) else str(output)
+    try:
+        content: InputContent = normalize_input_content(output)
+    except (TypeError, ValueError) as exc:
+        return _error_result(
+            call,
+            f"Tool {call.name!r} returned invalid content: {exc}",
+        )
     return ToolResultMessage(
         tool_call_id=call.id,
         tool_name=call.name,

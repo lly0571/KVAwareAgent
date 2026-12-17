@@ -27,7 +27,9 @@ async def read_back(workspace: Path, relative: str) -> str:
     except ImportError:
         return (workspace / relative).read_text(encoding="utf-8")
     tool = create_read_tool(workspace)
-    return await tool.execute({"path": relative})
+    result = await tool.execute({"path": relative})
+    assert isinstance(result, str)
+    return result
 
 
 def test_prompt_constants():
@@ -351,6 +353,7 @@ async def test_edit_diff_truncated(tmp_path: Path):
             ],
         }
     )
+    assert isinstance(result, str)
     assert "[diff truncated" in result
     diff_part = result.split("\n", 1)[1]
     assert len(diff_part.encode("utf-8")) <= 8 * 1024 + 256

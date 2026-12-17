@@ -2,7 +2,7 @@
 
 面向自托管推理的 Python Agent 运行时，探索如何在有限的 GPU KV Cache 下并发执行多轮工具任务。
 
-**当前进度 · Phase 2**　基础工具与上下文管理分步计划已落地。[Agent Core](src/agent_core/agent/README.md) 支持 `concurrency_safe` 安全分组并行与可注入的 `transform_context`；Coding 工具 `read / grep / write / edit / bash` 与 Research 工具 `web_search / web_fetch` 位于 `src/kvagent/tools/`；[Prompt 组装与项目指令](src/kvagent/prompts/README.md)、Token 估算、窗口预算、Compact 检查点与一次零输出超窗恢复已实现；[示例 CLI](examples/minimal_agent.py) 支持显式上下文预算与本地 Chat 真实工具调用。验收见 [基础工具](docs/acceptance/phase2-basic-tools.md) 与 [Prompt 与上下文管理](docs/acceptance/phase2-prompt-context.md)。
+**当前进度 · Phase 2**　基础工具与上下文管理分步计划已落地。[Agent Core](src/agent_core/agent/README.md) 支持 `concurrency_safe` 安全分组并行与可注入的 `transform_context`；Coding 工具 `read / grep / write / edit / bash` 与 Research 工具 `web_search / web_fetch` 位于 `src/kvagent/tools/`；[Prompt 组装与项目指令](src/kvagent/prompts/README.md)、Token 估算、窗口预算、Compact 检查点与一次零输出超窗恢复已实现；[示例 CLI](examples/minimal_agent.py) 支持显式上下文预算与本地 Chat 真实工具调用。验收见 [基础工具](docs/acceptance/phase2-basic-tools.md) 与 [Prompt 与上下文管理](docs/acceptance/phase2-prompt-context.md)。图片输入与工作区 `read` 图片分支已接入 AI Layer、上下文管理和 CLI，需可选 `vision` 依赖（Pillow），见 [多模态验收](docs/acceptance/phase3-multimodal.md)。
 
 | 里程碑 | 状态与证据 |
 |---|---|
@@ -10,6 +10,7 @@
 | Agent Loop | 已合入 `44fdae9` 并支持安全分组并行。[循环](tests/agent/test_loop.py) 36 项与[并行调度](tests/agent/test_parallel.py) 11 项离线用例覆盖流式回答、工具回填、轮次限制、错误与取消、事件快照、历史隔离和独占边界 |
 | 基础工具与 CLI | **已实现**。[151 个工具用例](tests/tools)与 [16 个 CLI 用例](tests/agent/test_cli.py)离线通过。本地 Chat [read/grep 验收](tests/integration/test_agent_read.py)通过，Tavily 在线验收需显式开启（[记录](docs/acceptance/phase2-basic-tools.md)） |
 | Prompt 与上下文管理 | **已实现**。分段 Prompt 与静态前缀、`AGENTS.md`、Token 估算与窗口预算、Compact 与内存检查点、一次超窗恢复、CLI 预算参数与上下文事件见[验收记录](docs/acceptance/phase2-prompt-context.md)。本地 Chat 小预算下读文件、触发压缩并通过摘要答对随机事实 |
+| 多模态输入 | **已实现**。`TextContent / ImageContent` 与 `InputContent`、`vllm-completions` / `openai-completions` 工具图片发送方式、`supports_images` 显式能力、图片尺寸估算与含图摘要检查点、工作区 `read` 图片与安全 CLI 概况见[验收记录](docs/acceptance/phase3-multimodal.md) |
 | Skills 与 MCP | **已实现**。自动发现标准 Skill 目录，通过 `read_skill` 按需加载文档，用 `--mcp-config` 显式接入 Streamable HTTP 服务。本地模型已按技能指引调用获准的 MCP 工具并返回随机查询结果，见[验收记录](docs/acceptance/phase3-skills-mcp.md) |
 
 ## 为什么做这个项目

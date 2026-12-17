@@ -72,7 +72,7 @@ flowchart TD
 | 边界 | Core 负责 | 应用负责 |
 |---|---|---|
 | `stream_fn(context, options)` | 消费 [StreamEvent](../../src/agent_core/ai/events.py)，按终止事件判断响应是否完整 | 最小用法注入 [client.bind(chat_ref)](../../src/agent_core/ai/client.py)，之后可替换为带会话、准入和租约结算的流函数 |
-| `AgentTool` | 使用 `ToolDefinition` 校验参数，调度异步执行，生成 `ToolResultMessage` | 提供获准的 [Research、Coding 或 MCP 工具](04-tools.md)、权限检查和资源清理 |
+| `AgentTool` | 使用 `ToolDefinition` 校验参数，调度异步执行，生成 `ToolResultMessage`；`execute` 返回 `InputContent`（字符串或有序文本/图片块） | 提供获准的 [Research、Coding 或 MCP 工具](04-tools.md)、权限检查和资源清理 |
 | `transform_context` | 默认保留历史，调用策略后将消息转换为模型输入 | 提供上下文策略、稳定的系统提示与工具快照、预算信息和压缩检查点 |
 | 完整 Turn 提交 | 等待提交成功后更新可见历史，默认只保存在内存 | 需要持久化时注入提交函数，应用侧的 SessionStore 负责 SQLite 短事务 |
 
@@ -91,6 +91,8 @@ flowchart TD
 | `length` 且含工具 | 整批零执行。能可靠配对时逐项回填截断错误，否则终止。纯文本截断或内容过滤按未完成处理 |
 | 网络失败、限流或服务异常 | 同一请求只由一层重试。直连由 AI Layer 处理，Router 接管时使用 `stream_once`。失败到达 Core 后按 `StreamError` 收尾，确认超窗时走下节的恢复路径 |
 | 断流或畸形响应 | 保留错误携带的 `partial_message` 供展示和诊断，不写入可重放历史，不执行其中的调用。已交付有效增量后禁止自动重放 |
+
+工具结果可以包含文本和图片块。Core 与事件只传递这些原始块：图片身份由 `tool_call_id` 和原调用顺序决定，并行工具即使逆序完成也按请求顺序回填；非法输出不再用 `str(output)` 兜底，而是按原调用 ID 回填受控工具错误。截断的调用整批不执行，取消的批次不提交；这些规则与图片块无关。
 
 ### 并行的边界
 

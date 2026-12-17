@@ -16,7 +16,8 @@ providers:
       # https://huggingface.co/Qwen/Qwen4-35B-A3B#thinking-control
       thinker:
         model: Qwen4-35B-A3B-NVFP4
-        api: openai-completions
+        api: vllm-completions
+        supports_images: true
         profile: qwen4-reasoning-effort
         context_window: 524288
         max_output_tokens: 32768
@@ -27,7 +28,8 @@ providers:
       # 同一后端模型的第二套配置：关闭思考、确定性采样，用于工具路由与分类。
       fast:
         model: Qwen4-35B-A3B-NVFP4
-        api: openai-completions
+        api: vllm-completions
+        supports_images: true
         profile: qwen4-reasoning-effort
         context_window: 524288
         reasoning:

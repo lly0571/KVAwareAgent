@@ -63,6 +63,7 @@ def _temp_file_state(path: Path) -> tuple[bool, int, bytes]:
 async def test_bash_pwd_is_workspace(tmp_path: Path):
     tool = create_bash_tool(tmp_path)
     result = await tool.execute({"command": "pwd"})
+    assert isinstance(result, str)
     assert result.strip() == _resolved_text(tmp_path)
 
 
@@ -121,6 +122,7 @@ async def test_bash_environment_inherited(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("KVAGENT_BASH_TEST", "hello42")
     tool = create_bash_tool(tmp_path)
     result = await tool.execute({"command": "echo $KVAGENT_BASH_TEST"})
+    assert isinstance(result, str)
     assert result.strip() == "hello42"
 
 
@@ -128,6 +130,7 @@ async def test_bash_long_single_line_tail_utf8_safe(tmp_path: Path):
     # 180000 bytes of "漢字" with no newline: one very long line.
     tool = create_bash_tool(tmp_path)
     result = await tool.execute({"command": "printf '漢字%.0s' {1..30000}"})
+    assert isinstance(result, str)
     assert "\ufffd" not in result
     tail = result.split("\n[Output truncated")[0]
     assert len(tail.encode("utf-8")) <= MAX_OUTPUT_BYTES
@@ -138,6 +141,7 @@ async def test_bash_long_single_line_tail_utf8_safe(tmp_path: Path):
 async def test_bash_many_lines_keeps_tail(tmp_path: Path):
     tool = create_bash_tool(tmp_path)
     result = await tool.execute({"command": "seq 1 3000"})
+    assert isinstance(result, str)
     first_line = result.split("\n[Output truncated")[0].split("\n")[0]
     assert first_line == str(3000 - MAX_OUTPUT_LINES + 1)
     assert "3000" in result
@@ -146,6 +150,7 @@ async def test_bash_many_lines_keeps_tail(tmp_path: Path):
 async def test_bash_full_output_temp_file_complete(tmp_path: Path):
     tool = create_bash_tool(tmp_path)
     result = await tool.execute({"command": "head -c 102400 /dev/zero | tr '\\0' 'a'"})
+    assert isinstance(result, str)
     assert "Full output saved to:" in result
     path_text = result.split("Full output saved to: ")[1].split("\n")[0]
     path = Path(path_text)
@@ -163,6 +168,7 @@ async def test_bash_temp_file_failure_still_returns_tail(tmp_path: Path, monkeyp
     monkeypatch.setattr(tempfile, "mkstemp", fail_mkstemp)
     tool = create_bash_tool(tmp_path)
     result = await tool.execute({"command": "head -c 61440 /dev/zero | tr '\\0' 'b'"})
+    assert isinstance(result, str)
     assert "could not save full output" in result
     tail = result.split("\n[Output truncated")[0]
     assert len(tail) == MAX_OUTPUT_BYTES
@@ -239,6 +245,7 @@ async def test_background_process_holding_pipe_does_not_delay_shell_exit(
         tool.execute({"command": "sleep 10 & echo ready; sleep 0.05; exit 0"}),
         timeout=2,
     )
+    assert isinstance(result, str)
     assert result.strip() == "ready"
 
 
