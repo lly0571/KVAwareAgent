@@ -27,5 +27,11 @@ __pycache__/
 *.sqlite3-shm
 /evals/reports/**/trace.jsonl
 
+docs/evaluation
+
+# Local SWE-bench Verified environment and its tests
+/evals/swe-bench/
+/tests/evals/conftest.py
+/tests/evals/test_swe_bench_eval.py
 
 .vscode

@@ -5,55 +5,60 @@
 ## 开始工作
 
 1. 查看 `git status --short --branch`，保留用户已有的修改和未跟踪文件。
-2. 从 [README](README.md) 确认当前阶段，从 [架构索引](docs/README.md) 找到相关模块。只读本次任务涉及的设计与验收用例。历史草案位于本地忽略目录，当前设计以 `docs/modules/` 为准。
-3. 对照现有代码、测试和配置确认实现状态。设计稿中的路径、命令、阈值和示例均可能尚未落地。发现行为与文档不一致时说明差异，并在本次改动范围内同步更新。
+2. 从 [项目首页](README.md) 了解目标与路线图，按 [架构索引](docs/README.md) 选读相关的 [模块设计](docs/modules/) 和 [验收记录](docs/acceptance/)。历史草案和本地计划可能未纳入版本控制。
+3. 用当前工作树的源码、测试和配置确认行为。首页的阶段标签、设计示例和历史测试数可能滞后。发现差异时说明原因，在任务范围内同步文档。
 
-当前处于 Phase 2。AI Layer、最小 Agent Loop 与基础工具（工作区 `read / grep / write / edit / bash`、Research `web_search / web_fetch`、示例 CLI 与并行工具调用）已实现并通过离线测试，本地 Chat 的 read/grep 集成验收已通过。下一步完善上下文管理、Skills、MCP、会话持久化和评测基线，再实现 KV 调度与多端接入。按当前任务推进，避免提前搭建后续阶段的空模块。
+当前可运行路径是 [示例 CLI](examples/minimal_agent.py) 在进程内组装工具、Prompt 和上下文策略，调用 Agent Loop 直连 Chat。上下文管理、多模态输入、Skills 和 MCP 客户端、首版会话持久化（`kvagent.store`、`kvagent.runtime`、SQLite、跨进程恢复）已接入。工作树中另有轮次前缀观测与 SWE-bench Verified 基线运行器。常驻 Daemon、KV 准入和跨节点调度仍在设计中，按任务推进，避免预建空模块。
 
 ## 架构和依赖方向
 
-模块名称表示职责，具体包路径以工程初始化结果为准。应用依赖 Agent Core，Agent Core 依赖 AI Layer 的 Chat 接口。AI Layer 也可被应用独立调用。
+根项目打包 `src/agent_core` 和 `src/kvagent`。应用负责组装，`agent_core.agent` 依赖 `agent_core.ai` 的 Chat 接口，AI Layer 可独立使用。两层内核都不导入 `kvagent`、示例、评测器、数据库或 UI。
 
-| 设计入口 | 修改时保持的边界 |
+| 实现入口 | 职责与对应测试 |
 |---|---|
-| [01 AI Layer](docs/modules/01-llm.md) | Provider 工厂管理服务实例和客户端，API 适配器转换请求、流与错误。厂商 SDK 类型止于适配器。先实现 Chat 和离线 Faux，再扩展 Embedding、Rerank、Decision，语音能力后置。 |
-| [02 Agent Core](docs/modules/02-agent-core.md) | 当前通过 `stream_fn`、`AgentTool` 和只读的 `on_event` 回调接入。上下文变换、工具钩子、插话与追加后续实现。Core 可独立运行，不导入 Router、SQLite、Daemon 或 UI。 |
-| [03 上下文](docs/modules/03-context.md) · [04 工具](docs/modules/04-tools.md) | Research 与 Coding 共享循环。应用组装 Prompt、Skills 和获准工具。工具参数先校验，结果按原调用 ID 和顺序回填。禁止执行截断的工具调用。 |
-| [05 运行时](docs/modules/05-runtime.md) · [08 接入](docs/modules/08-interfaces.md) | 示例 CLI 可直接运行 Core。多会话阶段由单个 Daemon 持有会话、连接池和调度预算。正式 CLI、WebUI、ACP 与 MCP 桥通过协议接入。 |
-| [06 准入](docs/modules/06-admission.md) · [07 路由](docs/modules/07-routing.md) | Router 负责准入、亲和、优先级、权重和外溢。首轮单卡实验只读引擎指标。只有配置和会话都明确允许时才能向云端发送上下文。 |
-| [09 评测](docs/modules/09-evaluation.md) | 用同一份执行轨迹计算任务质量、有效吞吐和端到端延迟。区分模拟、负载重放和真机结果。 |
+| [agent_core.ai](src/agent_core/ai/README.md) | Chat、Embedding、Rerank、Decision 和离线 Faux。Provider 管理客户端，API 适配器转换请求、流和错误，封装厂商 SDK 类型。见 [模型配置](examples/models.yaml) 与 [tests/ai](tests/ai/)。 |
+| [agent_core.agent](src/agent_core/agent/README.md) | `agent_loop` 接收 `stream_fn`、`AgentTool`、只读事件回调 `on_event` 和可选的 `transform_context`。[context/](src/agent_core/agent/context/) 管理估算、预算、Compact 和内存检查点。见 [tests/agent](tests/agent/)。 |
+| [kvagent.prompts](src/kvagent/prompts/README.md) | `build_prompt` 按实际工具、预设、项目指令和技能清单构建 `PromptSnapshot`。修改模板或工具定义时核对 [请求快照](tests/agent/snapshots/) 和 [Prompt 测试](tests/agent/test_prompts.py)。 |
+| [kvagent.tools](src/kvagent/tools/) | `coding/`、`research/`、`skills/`、`mcp/` 提供工具。工具行为见 [tests/tools](tests/tools/)，预设、命令行和输出见 `tests/agent/test_cli*.py`。 |
+| `src/kvagent/router/` | `TurnHashObserver` 包装主请求流，`NodePrefixIndex` 按节点记录输入边界。见 `tests/router/`。 |
+| `src/kvagent/store/` | SQLite 会话库：不可变快照、完整消息编解码、Run/Turn 短事务与检查点。见 `tests/session/test_store.py`。 |
+| `src/kvagent/runtime/` | `SessionManager`：会话锁、模型授权、工具声明/执行绑定、取消、关闭与中断恢复。见 `tests/session/test_runtime.py`。 |
+| `evals/swe-bench/` | Verified 作答、补丁交接、官方评分和报告。先读该目录的 `README.md`，离线测试在 `tests/evals/`，指标见 [评测设计](docs/modules/09-evaluation.md)。 |
 
 ### 容易破坏的约定
 
-- `ModelRef(provider_id, model_id)` 定位一条用户配置，`model` 是发给后端的名称。`api` 注册项决定调用能力。不要增加重复的 `kind` 或按模型名称猜测能力。
-- 采样、reasoning 和 `extra_body` 默认值归模型配置。单次覆盖不得污染其他请求。保留显式的零值，缓存反馈缺失记为 `None`。
-- 每次推理只由一层执行重试。已交付有效增量后不自动重放。取消和异常都要关闭流、回收租约。等待工具期间不占推理槽，每次运行只发一次 `RunEnd`。
-- 会话固定预设版本和工具快照。静态前缀保持确定性，避免注入动态时间或随机 ID。Compact 保持工具请求与结果成对，更新复用估计，不假定 GPU 缓存已释放。
+- **模型与流**。`ModelRef(provider_id, model_id)` 定位配置，`model` 是后端名称，`api` 注册项决定调用能力。图片需显式开启 `supports_images`，保留 `InputContent` 中文本和图片的顺序。单次覆盖采样、reasoning 或 `extra_body` 不得污染其他请求。只由一层重试，交付有效增量后不自动重放。
+- **工具批次**。先关闭推理流，再执行校验通过的调用。若响应被截断，整批工具都不执行。只有连续的 `concurrency_safe` 调用可并行，组内受 `max_tool_concurrency` 限制，独占调用隔开前后两组。按原 ID 和顺序将助手请求与整批结果一起提交。取消时关闭流、取消并等待子任务，继续传播取消信号，每次运行只发一次 `RunEnd`。
+- **上下文**。每次运行固定系统文本和工具快照。变换只作用于隔离副本，Compact 按完整工具批次切分，所有摘要段成功后才提交检查点。仅在明确超窗且该轮尚无有效正文、推理或工具增量时允许恢复一次，恢复和摘要不额外消耗逻辑轮次。
+- **前缀观测**。静态 `prefix_hash` 保持确定性，避免动态时间或随机 ID。轮次哈希与实际请求的 `wire_projection` 保持一致，跳过含图输入和独立摘要。先查再登记，只有收到 `StreamDone` 才登记。逻辑共享量不代表引擎命中，`cache_read_tokens` 缺失为 `None`，显式零值保留。观测不得改变请求、顺序和准入预算。
+
+### CLI 与权限
+
+- 默认 `readonly` 提供 `read / grep`，缺少 `rg` 时禁用 `grep`。`coding` 增加 `write / edit / bash`，工作目录无法限制任意 Shell 命令，只在可信或隔离环境启用。`research` 使用 `web_search / web_fetch`。回答正文写 stdout，工具、推理和上下文诊断写 stderr。
+- `readonly` 和 `coding` 默认只注入工作区根目录的 `AGENTS.md`，`research` 不自动注入。修改本文件会改变以本仓库为工作区的静态前缀。技能从项目和用户的 `.agents/skills/` 发现，同名时项目优先，正文由 `read_skill` 按需加载。测试时可分别用 `--no-project-instructions` 和 `--no-skills` 隔离环境。
+- 仅显式传入 `--mcp-config` 才连接 Streamable HTTP 服务。按[配置示例](examples/mcp.yaml)用远端原名授权工具。`readonly` 仅约束内置工具，远端工具仍可能写入。只有配置和会话都明确允许时才可将上下文发送给云端模型。
 
 ## 开发环境
 
 使用 Python 3.12 及以上版本，保持对 3.12 的兼容。用 uv 管理项目内的 `.venv`，依赖和工具配置见 [pyproject.toml](pyproject.toml)。不要向系统 Python 或共享 Conda 环境安装项目依赖。
 
-首次创建锁文件用 `uv sync --python 3.12`。已有 `uv.lock` 时使用 `uv sync --locked`。修改依赖后运行 `uv lock`，检查变更并将锁文件与配置一同提交。
+在仓库根目录执行 `uv sync --locked` 即可开发内核和运行示例 CLI。修改依赖后在对应项目目录运行 `uv lock`，检查变更并将锁文件与配置一同提交。
 
-| 环境 | 同步命令（已有锁文件） |
-|---|---|
-| AI Layer、Agent Core 和默认开发工具 | `uv sync --locked` |
-| 交互式 CLI | `uv sync --locked --extra cli` |
-| FastAPI、SQLite 和 Prometheus | `uv sync --locked --extra runtime` |
-| MCP 与 ACP | `uv sync --locked --extra integrations` |
-| 完整开发环境 | `uv sync --locked --all-extras` |
+- 图片处理加 `--extra vision`（Pillow），MCP 客户端加 `--extra integrations`。部分本地 MCP 测试还需要 `--extra runtime` 提供的 uvicorn。`cli` 是可选交互组件，示例使用 argparse。
+- 全部可选依赖用 `uv sync --locked --all-extras`。运行时给 `uv run` 加相应的 `--extra` 或 `--all-extras`。已同步的环境可用 `uv run --no-sync` 复用。若默认缓存不可写，可设置 `UV_CACHE_DIR="$PWD/.local/uv-cache"`。
+- SWE-bench 运行器用根项目环境，入口为 `PYTHONPATH=evals/swe-bench uv run --no-sync python -m swe_bench_eval --help`。数据导出与官方评分使用独立的 Python 3.12 环境，在 `evals/swe-bench/` 下用该目录的 `uv.lock` 执行 `uv sync --locked`。根项目的 `--all-extras` 不包含评分器。
 
-先运行与变更相关的测试，再按影响范围扩大验证。按需在 `uv run` 后加上对应的 `--extra` 或 `--all-extras`。尚无测试时明确说明，不能把未收集到测试视为通过。
+先运行相关测试，再按影响范围扩大验证。以下命令在仓库根目录执行。需要覆盖所有可选依赖且保留原有 `.venv` 时，可用 `uv run --isolated --locked --all-extras pytest -q -rs -m "not integration"`。
 
 ```bash
-uv run ruff format --check .
-uv run ruff check .
-uv run pyright
-uv run pytest -q -m "not integration"
+uv run --locked python examples/minimal_agent.py --help
+uv run --locked ruff format --check .
+uv run --locked ruff check .
+uv run --locked pyright
+uv run --locked pytest -q -rs -m "not integration"
 ```
 
-外部服务、真实模型或 GPU 用例标记为 `@pytest.mark.integration`，准备好环境后用 `uv run --all-extras pytest -q -m integration` 单独运行。
+检查 `-rs` 输出，缺少可选依赖、命令或服务会导致跳过。未收集或跳过的用例不能计为通过。外部服务、真实模型或 GPU 用例标记为 `@pytest.mark.integration`，按 [集成测试配置](tests/integration/conftest.py) 准备服务后用 `uv run --locked --all-extras pytest -q -rs -m integration` 单独运行。Tavily 在线验收还需显式设置 `KVAGENT_RUN_TAVILY_TESTS=1` 和 `TAVILY_API_KEY`。
 
 ## Python 代码风格
 
@@ -66,8 +71,8 @@ uv run pytest -q -m "not integration"
 
 ## 测试与交付
 
-- 默认用 Faux Provider、固定响应和临时目录做离线测试。真实模型、GPU、在线检索和付费 API 的集成测试单独运行。修复缺陷时补回归用例。
-- 改流式处理时覆盖交错工具参数、尾包用量、断流与取消。改循环时检查事件顺序、工具失败、`steer` 与 `follow_up` 的消费时机。改 Prompt 或序列化时比较请求快照。
-- 改调度策略时给出同一负载下的基线对照，至少包含调优后的固定并发。报告成功率、每小时正确任务数和长任务等待。缓存命中率用于解释结果。[历史观测](docs/MOTIVATION.md) 不能充当优化收益。
+- 默认用 Faux Provider、固定响应和临时目录做离线测试，隔离用户技能目录和真实凭证。修复缺陷时补回归用例。
+- 改流式处理时覆盖交错工具参数、尾包用量、断流与取消。改循环时检查事件快照、并发分组、失败回填和历史隔离。改序列化或上下文时比较请求快照，覆盖图片、压缩和一次超窗恢复。
+- 首轮单卡实验只读引擎指标。改调度策略时用同一负载与调优后的固定并发对照，报告成功率、每小时正确任务数和长任务等待。区分模拟、重放和真机结果。缓存命中率用于解释结果，[历史观测](docs/MOTIVATION.md) 不能充当优化收益。
 - 文档变更检查相对链接、代码块和配置示例。临时计划放在 `plans/`，本地材料放在 `.local/`。不要提交凭证、会话数据库、原始轨迹或含私有数据的样例。
 - 提交时按单一目的组织变更，使用 Conventional Commits，例如 `feat(ai): 支持流式工具调用`。交付时说明修改范围、实际验证结果和未验证项。
