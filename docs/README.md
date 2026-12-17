@@ -9,10 +9,10 @@ KVAwareAgent 是面向个人自托管推理的 Python Agent 运行时。用户�
 | 模块 | 负责的决定 |
 |---|---|
 | [01 · AI Layer 与模型调用](modules/01-llm.md) | 如何选择 Provider 与模型、配置 reasoning、图片能力，以及调用 Chat、Embedding、Rerank 和 Decision（已实现，见 [Phase 1 验收记录](acceptance/phase1-ai-layer.md) 与 [多模态验收记录](acceptance/phase3-multimodal.md)）。ASR 与 TTS 后置 |
-| [02 · Agent Core](modules/02-agent-core.md) | [已实现的循环](../src/agent_core/agent/README.md)如何处理流式输出、工具回填、取消、安全分组并行与一次超窗恢复。持久化是后续设计 |
-| [03 · Prompt 与上下文](modules/03-context.md) | 已实现的[分段 Prompt](../src/kvagent/prompts/README.md)、项目指令、稳定前缀、估算预算与 Compact 检查点，含图片估算与含图摘要单元 |
-| [04 · 工具与 MCP](modules/04-tools.md) | 已实现工作区 `read / grep / write / edit / bash` 与 Research `web_search / web_fetch`、`read` 的文本分页和图片分支、[Skills 发现与 `read_skill`](../src/kvagent/tools/skills/discovery.py)、显式配置的 Streamable HTTP MCP 工具（见 [Phase 3 验收记录](acceptance/phase3-skills-mcp.md)）；MCP 客户端池后置 |
-| [05 · 会话与 SQLite](modules/05-runtime.md) | 谁持有执行状态，哪些信息需要保存，何时回收资源 |
+| [02 · Agent Core](modules/02-agent-core.md) | [已实现的循环](../src/agent_core/agent/README.md)如何处理流式输出、工具回填、取消、安全分组并行、一次超窗恢复、`commit_turn` 完整轮次提交与 `tool_definitions` 声明/执行分离 |
+| [03 · Prompt 与上下文](modules/03-context.md) | 已实现的[分段 Prompt](../src/kvagent/prompts/README.md)、项目指令、稳定前缀、估算预算与 Compact 检查点，含图片估算、含图摘要单元及持久化检查点提交/恢复校验 |
+| [04 · 工具与 MCP](modules/04-tools.md) | 已实现工作区 `read / grep / write / edit / bash` 与 Research `web_search / web_fetch`、`read` 的文本分页和图片分支、[Skills 发现与 `read_skill`](../src/kvagent/tools/skills/discovery.py)、显式配置的 Streamable HTTP MCP 工具（见 [Phase 3 验收记录](acceptance/phase3-skills-mcp.md)）；恢复会话时固定旧声明并重新绑定当前授权执行表；MCP 客户端池后置 |
+| [05 · 会话与 SQLite](modules/05-runtime.md) | 已实现的进程内 [SessionManager](../src/kvagent/runtime/README.md) 与 [SQLite 存储](../src/kvagent/store/README.md)：不可变快照、完整 Turn 短事务、进程内会话互斥、取消/关闭、中断恢复、模型双重授权与跨进程检查点（见 [Phase 4 验收记录](acceptance/phase4-session-persistence.md)）。常驻 Daemon、调度与跨进程主动取消后置 |
 | [06 · 单卡 KV 准入](modules/06-admission.md) | 怎样根据负载动态调整并发，如何处理等待、误差与过载 |
 | [07 · 节点与云端路由](modules/07-routing.md) | 多节点如何选择，何时允许外溢，如何约束费用与配额。已实现的[轮次级前缀哈希与节点索引](../src/kvagent/router/README.md) 只记录预测，不参与排序或准入 |
 | [08 · CLI、WebUI 与外部接入](modules/08-interfaces.md) | 不同入口如何共享会话、指令和事件 |

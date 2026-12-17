@@ -8,15 +8,15 @@
 
 | 文件 | 负责的逻辑 |
 |---|---|
-| [`types.py`](types.py) | `AgentPhase`、`ContinueReason`、`RunStopReason`、`AgentTool`、`AgentLoopResult` 与 `StreamFn` |
+| [`types.py`](types.py) | `AgentPhase`、`ContinueReason`、`RunStopReason`、`AgentTool`、`AgentLoopResult`、`TurnCommit`、`TurnCommitFn` 与 `StreamFn` |
 | [`events.py`](events.py) | 只用于观察的通知：阶段变化、正文与推理增量、工具开始/结束和运行结束 |
-| [`loop.py`](loop.py) | 公开入口 `agent_loop`，内部提取流消费 `_consume_stream`、安全分组 `_group_tool_calls` 与工具批次执行 `_execute_tool_calls`；接入 `transform_context` 与一次零输出超窗恢复 |
+| [`loop.py`](loop.py) | 公开入口 `agent_loop`，内部提取流消费 `_consume_stream`、安全分组 `_group_tool_calls` 与工具批次执行 `_execute_tool_calls`；接入 `transform_context`、一次零输出超窗恢复、`tool_definitions` 固定声明/执行分离与 `commit_turn` 完整轮次提交 |
 | [`context/`](context/) | `ContextBudget`、`TokenEstimator`、Compact 与检查点、`ContextManager` 和 `PreparedContext` 策略接口；不依赖应用、数据库或 UI |
 | [`__init__.py`](__init__.py) | 公共类型与入口导出 |
 
 ## 使用方式
 
-调用方传入包含本轮用户输入的完整历史，循环在自己的副本上运行，原列表不会被修改。结果只包含本次新增的完整消息，续轮时追加 `result.new_messages` 即可。
+调用方传入包含本轮用户输入的完整历史，循环在自己的副本上运行，原列表不会被修改。结果只包含本次新增的完整消息，续轮时追加 `result.new_messages` 即可。可选 `tool_definitions` 固定模型看到的工具声明，`tools` 只提供可执行函数；可选 `commit_turn` 在每个完整 Turn 边界等待应用提交隔离副本，失败立即停止，默认仍只保存在内存。`ContextManager` 同时支持可选 `commit_checkpoint` 与公开 `restore_checkpoint`，先持久化压缩检查点再替换内存状态。
 
 ```python
 """Run one scripted tool turn with the offline Faux provider."""
@@ -101,6 +101,10 @@ if __name__ == "__main__":
 | 外部取消或并行子任务单独取消 | 关闭活动流，停止派发，取消并等待已启动的工具子任务。清理后继续传播 `CancelledError`，未完成批次不进入历史 |
 | 轮次预算耗尽且仍需续轮 | 提交已完成工具批次后返回 `RunStopReason.MAX_TURNS`，不追加总结请求 |
 
+`agent_loop` 的 `tool_timeout_s` 和 CLI 的 `--tool-timeout SECONDS` 默认 300 秒，接受有限正数。持久化会话沿用创建时的值。每次调用通过校验、获得执行机会后才开始计时。Bash 可通过参数 `timeout` 缩短或延长本次时限。MCP 和检索服务自身的网络超时仍然有效。
+
+超时按原调用 ID 回填 `is_error=True`，保留同批其他结果。用户取消时整批未提交结果丢弃。超时通过异步取消执行，Bash 会清理进程组。阻塞线程或远端已开始的操作可能继续执行。
+
 工具执行前推理流已经关闭，因此工具等待期间不占用主请求租约。默认最多 15 轮；`max_turns` 计逻辑模型调用次数，AI Layer 内部重试仍属于同一轮。`max_tool_concurrency` 默认 4，只限制单个安全组内的并发数；未声明 `concurrency_safe` 的工具（默认 `False`）始终独占执行，行为与串行路径一致。
 
 ## 上下文管理
@@ -137,7 +141,7 @@ result = await agent_loop(
 
 ## 关键取舍
 
-- **安全分组与独占隔离**：`AgentTool.concurrency_safe` 默认 `False`，未声明即独占。连续安全调用按原顺序分组，组内用信号量限制并发，`ToolStart`/`ToolEnd` 随实际开始和结束发出，允许乱序完成；结果按原索引回填，单项失败不丢失其他结果。独占调用等待前组结束并阻止后组提前启动。工具超时和权限钩子留给后续步骤。
+- **安全分组与独占隔离**：`AgentTool.concurrency_safe` 默认 `False`，未声明即独占。连续安全调用按原顺序分组，组内用信号量限制并发，`ToolStart`/`ToolEnd` 随实际开始和结束发出，允许乱序完成；结果按原索引回填，单项失败不丢失其他结果。独占调用等待前组结束并阻止后组提前启动。权限钩子留给后续步骤。
 - **完整 Turn 提交**：只有终止消息完整且可配对时才把助手请求与整批工具结果写入新增历史。失败、过滤或取消时的部分输出只通过结果或错误对象供展示。
 - **结果与异常分工**：模型流、协议和不可用输出以 `RunStopReason.ERROR` 连同 `error` 返回；外部任务取消不属于普通错误，清理后必须继续抛出 `CancelledError`。
 - **观察者不参与控制**：阶段、继续原因和结束原因由循环显式记录，通知不反向驱动执行，也不因观察者失败而中断运行。

@@ -4,7 +4,7 @@
 
 保留 Pi 的英文 Prompt、工具指导语和分段组装方式。先让 Python 版本在相同输入下产生可比行为，再研究上下文策略。模板文本单独存放，记录上游文件和版本，方便逐段审查差异。
 
-**实施状态（2026-12-16）**　[`kvagent.prompts`](../../src/kvagent/prompts/README.md) 提供 `build_prompt(...) -> PromptSnapshot`、根目录 `AGENTS.md` 加载、Skills 清单过滤和四个英文模板；[`agent_core.agent.context`](../../src/agent_core/agent/context/) 提供可替换估算器、窗口预算、按完整工具批次 Compact、摘要更新、内存检查点与 usage 锚点。`agent_loop` 通过 `transform_context` 接入并新增 `ContextPrepared` / `ContextCompacted` 事件与一次零输出超窗恢复；AI Layer 的 `ContextOverflowError` 只识别服务明确返回的超窗信号。离线与本地模型验证见 [Phase 2.8 验收记录](../acceptance/phase2-prompt-context.md)。
+**实施状态（2026-12-17）**　[`kvagent.prompts`](../../src/kvagent/prompts/README.md) 提供 `build_prompt(...) -> PromptSnapshot`、根目录 `AGENTS.md` 加载、Skills 清单过滤和四个英文模板；[`agent_core.agent.context`](../../src/agent_core/agent/context/) 提供可替换估算器、窗口预算、按完整工具批次 Compact、摘要更新、检查点与 usage 锚点。`agent_loop` 通过 `transform_context` 接入，并提供 `ContextPrepared` / `ContextCompacted` 事件与一次零输出超窗恢复；AI Layer 的 `ContextOverflowError` 只识别服务明确返回的超窗信号。离线与本地模型验证见 [Phase 2.8 验收记录](../acceptance/phase2-prompt-context.md)。**持久化检查点已接入**：`ContextManager` 支持可选 `commit_checkpoint` 与公开 `restore_checkpoint`；检查点额外记录覆盖原消息范围的摘要值，先持久化再替换内存状态并发出事件，恢复时校验前缀、范围、摘要值与工具批次边界，无效时回退完整历史并从数据库最大版本继续递增。实现与验证见 [Phase 4 验收记录](../acceptance/phase4-session-persistence.md)。
 
 ## 组装规则
 
@@ -69,9 +69,9 @@ AgentSpecVersion + 工具快照 + Skills 目录 + 项目上下文 + 模型信息
 
 ### 检查点与估算反馈
 
-检查点记录 `version`、`summary`、`covered_until`、`prefix_hash`、`tokens_before`、`tokens_after` 和摘要调用的 `usage`。全部分段通过后只提交一个版本并发出一次 `ContextCompacted`。用量按成功分段求和，任一段未报告的字段保留为 `None`。总耗时包含服务端拒绝的摘要请求。
+检查点记录 `version`、`summary`、`covered_until`、`prefix_hash`、`covered_digest`、`tokens_before`、`tokens_after` 和摘要调用的 `usage`。`covered_digest` 对覆盖范围内的原始消息计算，用于跨进程恢复时核对已提交历史。全部分段通过且投影校验成功后，注入的 `commit_checkpoint` 先完成持久化，再替换内存检查点并由 Loop 发出一次 `ContextCompacted`；写入失败、取消或摘要失败保留旧的内存检查点。若取消时数据库已提交新检查点，下次恢复使用已提交版本。用量按成功分段求和，任一段未报告的字段保留为 `None`。总耗时包含服务端拒绝的摘要请求。
 
-最终摘要以带 `[Context summary of earlier conversation]` 标记的合成用户消息放在静态前缀之后。原始历史和 `AgentLoopResult.new_messages` 都不含合成消息。压缩失败或取消时保留原检查点和历史。
+最终摘要以带 `[Context summary of earlier conversation]` 标记的合成用户消息放在静态前缀之后。原始历史和 `AgentLoopResult.new_messages` 都不含合成消息。压缩失败或取消时保留原内存检查点和历史。
 
 每轮每条 Turn 都经过 `PREPARING_CONTEXT`。Core 把历史、系统文本和工具定义的隔离快照及逻辑轮次、继续原因交给策略，策略返回消息投影和估算信息；Core 保留自己的系统文本与工具快照并再次校验。策略只能返回模型可见投影，不能修改已提交历史或校验器。
 
@@ -85,7 +85,7 @@ AgentSpecVersion + 工具快照 + Skills 目录 + 项目上下文 + 模型信息
 - `_summary_chunk` 同时检查真实块序列的 token、最多 8 张图片和 16 MiB base64 总量。整段放不下时按完整单元滚动更新；单个单元自身仍放不下时明确失败，不能拆开单元或丢图。
 - 最终投影必须通过历史配对校验，同时满足窗口和两项图片上限。因图片超限触发的压缩即使没有降低估算 token，只要解除超限也可提交检查点。
 
-发出 `ContextCompacted` 时携带轮次、原因、新版本、前缀摘要、压缩前后估算量、保留前缀估计、摘要耗时与用量，不包含摘要正文、完整 Prompt 或用户文件内容。调度器撤销旧历史的复用估计，只保留确认未变的前缀估计，下一轮重新估算；该事件不会直接释放 GPU 缓存。以上行为已按 [验收记录](../acceptance/phase2-prompt-context.md) 验证；后台预摘要、手动 Compact、精确 tokenizer 与 SQLite 检查点仍在后续阶段。
+发出 `ContextCompacted` 时携带轮次、原因、新版本、前缀摘要、压缩前后估算量、保留前缀估计、摘要耗时与用量，不包含摘要正文、完整 Prompt 或用户文件内容。调度器撤销旧历史的复用估计，只保留确认未变的前缀估计，下一轮重新估算；该事件不会直接释放 GPU 缓存。以上行为已按 [验收记录](../acceptance/phase2-prompt-context.md) 验证；检查点已由 [kvagent.store](../../src/kvagent/store/README.md) 与 [SessionManager](../../src/kvagent/runtime/README.md) 接入 SQLite，恢复校验与版本递增见 [Phase 4 验收](../acceptance/phase4-session-persistence.md)。后台预摘要、手动 Compact 与精确 tokenizer 仍在后续阶段。
 
 首版仅做基本窗口触发。按水位压缩、预测压缩收益、主动调整块优先级属于[后续实验](06-admission.md)。
 

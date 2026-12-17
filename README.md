@@ -2,7 +2,9 @@
 
 面向自托管推理的 Python Agent 运行时，探索如何在有限的 GPU KV Cache 下并发执行多轮工具任务。
 
-**当前进度 · Phase 2**　基础工具与上下文管理分步计划已落地。[Agent Core](src/agent_core/agent/README.md) 支持 `concurrency_safe` 安全分组并行与可注入的 `transform_context`；Coding 工具 `read / grep / write / edit / bash` 与 Research 工具 `web_search / web_fetch` 位于 `src/kvagent/tools/`；[Prompt 组装与项目指令](src/kvagent/prompts/README.md)、Token 估算、窗口预算、Compact 检查点与一次零输出超窗恢复已实现；[示例 CLI](examples/minimal_agent.py) 支持显式上下文预算与本地 Chat 真实工具调用。验收见 [基础工具](docs/acceptance/phase2-basic-tools.md) 与 [Prompt 与上下文管理](docs/acceptance/phase2-prompt-context.md)。图片输入与工作区 `read` 图片分支已接入 AI Layer、上下文管理和 CLI，需可选 `vision` 依赖（Pillow），见 [多模态验收](docs/acceptance/phase3-multimodal.md)。
+**当前进度 · Phase 4 会话持久化首版**　基础工具、上下文管理、多模态与 Skills/MCP 已落地。[Agent Core](src/agent_core/agent/README.md) 支持 `concurrency_safe` 安全分组并行、可注入的 `transform_context` 与完整 Turn 提交回调；[SessionManager](src/kvagent/runtime/README.md) 与 [SQLite 存储](src/kvagent/store/README.md) 支持重启后查看和追问、进程内取消、关闭与中断恢复，[示例 CLI](examples/minimal_agent.py) 默认落库并支持 `--ephemeral / --list-sessions / --show-session / --resume / --close-session`。验收见 [Phase 4 记录](docs/acceptance/phase4-session-persistence.md)；历史阶段见 [基础工具](docs/acceptance/phase2-basic-tools.md)、[Prompt 与上下文管理](docs/acceptance/phase2-prompt-context.md)、[多模态](docs/acceptance/phase3-multimodal.md) 与 [Skills/MCP](docs/acceptance/phase3-skills-mcp.md)。
+
+每个数据库同一时间只支持一个 Manager。使用同一库的 CLI 命令请依次执行。旧开发库请通过 `--session-db` 换用新路径。工具执行默认限时 300 秒，可用 `--tool-timeout` 调整。临时会话访问云端同样需要 `--allow-cloud`。
 
 | 里程碑 | 状态与证据 |
 |---|---|
@@ -12,6 +14,7 @@
 | Prompt 与上下文管理 | **已实现**。分段 Prompt 与静态前缀、`AGENTS.md`、Token 估算与窗口预算、Compact 与内存检查点、一次超窗恢复、CLI 预算参数与上下文事件见[验收记录](docs/acceptance/phase2-prompt-context.md)。本地 Chat 小预算下读文件、触发压缩并通过摘要答对随机事实 |
 | 多模态输入 | **已实现**。`TextContent / ImageContent` 与 `InputContent`、`vllm-completions` / `openai-completions` 工具图片发送方式、`supports_images` 显式能力、图片尺寸估算与含图摘要检查点、工作区 `read` 图片与安全 CLI 概况见[验收记录](docs/acceptance/phase3-multimodal.md) |
 | Skills 与 MCP | **已实现**。自动发现标准 Skill 目录，通过 `read_skill` 按需加载文档，用 `--mcp-config` 显式接入 Streamable HTTP 服务。本地模型已按技能指引调用获准的 MCP 工具并返回随机查询结果，见[验收记录](docs/acceptance/phase3-skills-mcp.md) |
+| 会话持久化 | **首版已实现**。进程内 `SessionManager`、SQLite 历史/检查点/图片快照、进程内会话互斥与取消/关闭/中断恢复、云端模型双重授权、恢复时固定 Prompt 与工具声明并重新绑定执行权限，CLI 默认持久化与临时模式见[验收记录](docs/acceptance/phase4-session-persistence.md)。本地模型联合验收未在本轮运行 |
 
 ## 为什么做这个项目
 
@@ -28,7 +31,7 @@
 | 1 · AI Layer（已完成） | [代码结构与 API](src/agent_core/ai/README.md) · [模块设计](docs/modules/01-llm.md) · [验收记录](docs/acceptance/phase1-ai-layer.md)。支持 Chat、Embedding、Rerank、System One Decision 与离线 Faux，示例见 [模型配置](examples/models.yaml) |
 | 2 · 最小 Agent（已完成） | [Agent Core](docs/modules/02-agent-core.md)、[工作区与 Research 工具](docs/modules/04-tools.md)、并行工具和[示例 CLI](examples/minimal_agent.py)已接入本地 Chat；验收见[记录](docs/acceptance/phase2-basic-tools.md) |
 | 3 · 可复用内核 | [Prompt 与上下文管理](docs/modules/03-context.md)以及 [Skills、MCP](docs/modules/04-tools.md) 已通过本地模型验收，后续完善会话持久化 |
-| 4 · 运行时与基线 | 增加 [Session、SQLite](docs/modules/05-runtime.md) 和执行轨迹，在固定语料上测量任务质量、吞吐与长任务延迟 |
+| 4 · 运行时与基线 | [Session、SQLite](docs/modules/05-runtime.md) 首版已实现并记录[验收](docs/acceptance/phase4-session-persistence.md)；评测数据集与基线见 [评测设计](docs/modules/09-evaluation.md) |
 | 5 · 单卡调度 | 对比直通、固定并发、水位限流、token 预算和 [Agent 感知准入](docs/modules/06-admission.md)，单独报告短会话的缓存命中率 |
 | 6 · 扩展接入 | 在单卡实验之后增加 [跨节点路由](docs/modules/07-routing.md)、可选云端和 [WebUI、ACP、MCP 导出](docs/modules/08-interfaces.md) |
 

@@ -4,7 +4,7 @@
 
 **设计决策**　用一个有轮次上限的异步循环驱动 Agent。代码顺序决定下一步，`AgentPhase` 供调用方观察当前工作，每个工具调用独立记录执行状态。应用在完整 Turn 边界提交历史。这样可以在一个函数里读完正常路径，也能说明断流、取消和进程崩溃各自会留下什么。
 
-**实施范围**　[Agent Core 循环](../../src/agent_core/agent/README.md) 已覆盖流式回答、串行与安全分组并行的工具回填、轮次上限、截断、断流、取消与单次收尾。模型请求、工具参数和观察者快照相互隔离；[`read`/`grep` 与示例 CLI](04-tools.md) 已用本地 Chat 验收。**上下文管理已实现**：`transform_context` 接入、Prompt 快照与静态前缀、估算与窗口预算、Compact 检查点、一次零输出超窗恢复及 `ContextPrepared` / `ContextCompacted` 事件见 [上下文设计](03-context.md) 与 [Phase 2.8 验收](../acceptance/phase2-prompt-context.md)。SQLite 持久化与 KV 预算策略仍属于目标设计。
+**实施范围**　[Agent Core 循环](../../src/agent_core/agent/README.md) 已覆盖流式回答、串行与安全分组并行的工具回填、轮次上限、截断、断流、取消与单次收尾。模型请求、工具参数和观察者快照相互隔离；[`read`/`grep` 与示例 CLI](04-tools.md) 已用本地 Chat 验收。**上下文管理已实现**：`transform_context` 接入、Prompt 快照与静态前缀、估算与窗口预算、Compact 检查点、一次零输出超窗恢复及 `ContextPrepared` / `ContextCompacted` 事件见 [上下文设计](03-context.md) 与 [Phase 2.8 验收](../acceptance/phase2-prompt-context.md)。**会话持久化已实现**：可选 `commit_turn` 在完整 Turn 边界等待应用提交，`tool_definitions` 将模型可见声明与实际执行表分离；SQLite 存储与恢复见 [会话运行时](05-runtime.md) 与 [Phase 4 验收](../acceptance/phase4-session-persistence.md)。KV 预算策略仍属于目标设计。
 
 ## 从一次调用看循环
 
@@ -67,14 +67,14 @@ flowchart TD
 
 ## 代码边界
 
-在 `src/agent_core/agent/` 实现。当前提供 `agent_loop(messages, *, stream_fn, tools=(), system=None, max_turns=15, max_tool_concurrency=4, on_event=None)`，内部提取流消费与工具执行函数。需要跨运行管理状态时再加 `Agent` 外壳。调用方传入包含本轮输入的历史，循环在自己的副本上运行，返回新增的完整消息、轮数、结束原因与末轮助手消息。
+在 `src/agent_core/agent/` 实现。当前提供 `agent_loop(messages, *, stream_fn, tools=(), tool_definitions=None, system=None, max_turns=15, max_tool_concurrency=4, tool_timeout_s=300.0, on_event=None, transform_context=None, commit_turn=None)`，内部提取流消费与工具执行函数。需要跨运行管理状态时由 `kvagent.runtime.SessionManager` 在外层持有；Core 仍可独立使用。调用方传入包含本轮输入的历史，循环在自己的副本上运行，返回新增的完整消息、轮数、结束原因与末轮助手消息。传入 `tool_definitions` 时，系统文本旁的模型声明与上下文估算固定使用这些定义，`tools` 只提供可执行函数；声明存在但没有执行器的调用回填不可用错误，声明外的新工具不会被执行。`commit_turn` 在最终回答、正常工具批次与截断错误回填三个分支统一接收隔离副本的 `TurnCommit`，成功后才追加内存历史，失败立即以 `ERROR` 停止且不进入下一轮。
 
 | 边界 | Core 负责 | 应用负责 |
 |---|---|---|
 | `stream_fn(context, options)` | 消费 [StreamEvent](../../src/agent_core/ai/events.py)，按终止事件判断响应是否完整 | 最小用法注入 [client.bind(chat_ref)](../../src/agent_core/ai/client.py)，之后可替换为带会话、准入和租约结算的流函数 |
 | `AgentTool` | 使用 `ToolDefinition` 校验参数，调度异步执行，生成 `ToolResultMessage`；`execute` 返回 `InputContent`（字符串或有序文本/图片块） | 提供获准的 [Research、Coding 或 MCP 工具](04-tools.md)、权限检查和资源清理 |
 | `transform_context` | 默认保留历史，调用策略后将消息转换为模型输入 | 提供上下文策略、稳定的系统提示与工具快照、预算信息和压缩检查点 |
-| 完整 Turn 提交 | 等待提交成功后更新可见历史，默认只保存在内存 | 需要持久化时注入提交函数，应用侧的 SessionStore 负责 SQLite 短事务 |
+| 完整 Turn 提交 | 等待提交成功后更新可见历史，默认只保存在内存；注入 `commit_turn` 时失败立即停止 | 需要持久化时注入提交函数，应用侧的 SessionStore 负责 SQLite 短事务 |
 
 媒体写稿助手可直接注入检索、核验工具和模型。KVAwareAgent 通过 SessionManager 绑定预设、路由和持久化。Core 不导入 Router、SQLite、Daemon、MCP 客户端或 UI。静态前缀沿用 [AI Layer 的确定性序列化](../../src/agent_core/ai/utils/serialize.py)，不注入动态时间或随机 ID。
 
@@ -130,7 +130,7 @@ flowchart TD
 
 **KV 预算取舍**　一条长请求可能符合模型窗口，但与其他活跃会话共享 GPU 时会超出节点预算。优先比较等待与压缩的代价，包括摘要开销、前缀失效后的重算和潜在质量损失。压缩后更新上下文版本和复用估计，不能据此认定 GPU 已释放旧块。单卡实验分别测任务正确率、有效吞吐、长任务等待和短上下文命中率。
 
-**后续研究**　可评估针对特定 KV 预算的轻量工具合并。当前不设计合并算法、不增加接口，也不改变调用 ID、执行次数或逐项回填语义。
+**后续研究**　可评估针对特定 KV 预算的轻量工具合并。当前不设计合并算法、不增加接口，也不改变调用 ID、执行次数或逐项回填语义。跨进程的已提交历史加载与检查点恢复已由 [SessionManager](05-runtime.md) 接入；Core 本身仍不访问数据库。
 
 ## 会话持久化与恢复
 
