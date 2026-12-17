@@ -438,6 +438,8 @@ async def test_interrupt_propagates_cancellation_and_closes_stream(tmp_path):
     entered = asyncio.Event()
 
     class BlockingClient:
+        catalog = ModelCatalog.from_dict(CATALOG)
+
         def bind(self, ref: ModelRef):
             def stream_fn(context, options):
                 async def gen():

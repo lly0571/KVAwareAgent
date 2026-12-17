@@ -21,3 +21,8 @@ def _isolated_user_skills(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
     empty = tmp_path / "user-skills"
     empty.mkdir()
     monkeypatch.setattr(skill_discovery, "default_user_skills_dir", lambda: empty)
+    # The CLI now defaults to persistent sessions under ~/.kvagent. Never let
+    # tests touch the developer's real session database.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
