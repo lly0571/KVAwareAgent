@@ -144,6 +144,13 @@ class ChatModelConfig(ModelConfigBase):
         sampling_by_reasoning: Sampling defaults per reasoning level. Keys
             must be in ``reasoning.supported``. Applied after the model
             defaults and before per-call overrides.
+        session_access: Session and ephemeral access policy for this model:
+            ``local`` (no per-session cloud grant required),
+            ``allow_cloud`` (requires an explicit per-session cloud grant) or
+            ``disabled`` (history may be viewed but new requests are
+            refused). When omitted, only Faux providers and loopback HTTP
+            endpoints are treated as local; any other endpoint requires an
+            explicit policy.
     """
 
     profile: str | None = None
@@ -156,6 +163,7 @@ class ChatModelConfig(ModelConfigBase):
     top_k: int | None = Field(default=None, ge=1)
     reasoning: ReasoningConfig | None = None
     sampling_by_reasoning: dict[str, SamplingConfig] = Field(default_factory=dict)
+    session_access: Literal["local", "allow_cloud", "disabled"] | None = None
 
     @model_validator(mode="after")
     def _reasoning_levels_known(self) -> ChatModelConfig:

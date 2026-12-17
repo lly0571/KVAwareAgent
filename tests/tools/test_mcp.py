@@ -968,3 +968,49 @@ async def test_diagnostics_and_config_never_leak_header_values(
         assert "test-key-123" not in rendered
     finally:
         await local.stop()
+
+
+def test_source_binding_uses_raw_names_and_endpoint_even_on_name_collision(
+    mcp_deps, tmp_path
+):
+    from dataclasses import replace
+
+    from kvagent.runtime import bind_tools, build_tool_snapshots
+    from kvagent.tools.mcp.client import _adapt_server_tools
+    from tests.session.helpers import make_snapshot
+
+    def adapt(
+        server="foo.bar", name="a.b", endpoint="https://test.invalid/mcp", used=None
+    ):
+        config = MCPConfig.model_validate(
+            {"mcpServers": {server: {"url": endpoint, "tools": ["*"]}}}
+        )
+        sources = {}
+        tools, warnings = _adapt_server_tools(
+            server,
+            config.servers[server],
+            [_tool(name, "example", {"type": "object"})],
+            None,
+            30,
+            set() if used is None else used,
+            sources,
+        )
+        assert not warnings
+        return tools, sources
+
+    tools, sources = adapt()
+    visible = tools[0].definition.name
+    assert visible == "mcp__foo_bar__a_b"
+    snapshot = replace(
+        make_snapshot(tmp_path), tools=build_tool_snapshots(tools, sources=sources)
+    )
+    assert bind_tools(snapshot, tools, sources=sources) == tuple(tools)
+    assert not bind_tools(snapshot, tools)
+    assert "https://" not in sources[visible]
+    for changed, identities in [
+        adapt(server="foo_bar"),
+        adapt(name="a_b"),
+        adapt(endpoint="https://other.invalid/mcp"),
+        adapt(used={visible}),
+    ]:
+        assert not bind_tools(snapshot, changed, sources=identities)

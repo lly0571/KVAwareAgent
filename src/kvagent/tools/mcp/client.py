@@ -22,6 +22,7 @@ module; applications only see ``AgentTool`` objects.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -31,6 +32,7 @@ from jsonschema import Draft202012Validator, SchemaError
 
 from agent_core.agent import AgentTool
 from agent_core.ai import ToolDefinition
+from agent_core.ai.utils.serialize import canonical_json
 from kvagent.tools.mcp.config import (
     SDK_MISSING_MESSAGE,
     MCPConfig,
@@ -330,6 +332,7 @@ def _adapt_server_tools(
     session: Any,
     timeout: float,
     used: set[str],
+    sources: dict[str, str] | None = None,
 ) -> tuple[list[AgentTool], list[str]]:
     """Filter discovered tools through the whitelist and adapt them.
 
@@ -340,6 +343,7 @@ def _adapt_server_tools(
         session: SDK session the adapted tools will call.
         timeout: Per-call timeout in seconds.
         used: Names already allocated across all servers in this run.
+        sources: Optional output mapping for registered tool identities.
 
     Returns:
         Adapted tools sorted by their registered name, and per-tool
@@ -364,6 +368,9 @@ def _adapt_server_tools(
             )
             continue
         visible = registered_tool_name(server, name, used)
+        if sources is not None:
+            identity = canonical_json([server, name, config.url])
+            sources[visible] = "mcp:" + hashlib.sha256(identity.encode()).hexdigest()
         tools.append(
             _build_agent_tool(
                 visible,
@@ -447,6 +454,7 @@ async def open_mcp_tools(
     config: MCPConfig,
     *,
     timeout_seconds: float = 30.0,
+    sources: dict[str, str] | None = None,
 ) -> AsyncIterator[tuple[list[AgentTool], list[str]]]:
     """Open every configured MCP server and expose its approved tools.
 
@@ -455,6 +463,7 @@ async def open_mcp_tools(
             implicitly. Header credentials are expanded here, once per
             created client, and never appear in diagnostics.
         timeout_seconds: Connection and per-call timeout in seconds.
+        sources: If provided, record the source digest of each registered tool.
 
     Yields:
         ``(tools, diagnostics)``: the adapted tools of every reachable
@@ -477,7 +486,13 @@ async def open_mcp_tools(
                     _open_server(server, timeout_seconds)
                 )
                 server_tools, warnings = _adapt_server_tools(
-                    server_name, server, raw_tools, session, timeout_seconds, used
+                    server_name,
+                    server,
+                    raw_tools,
+                    session,
+                    timeout_seconds,
+                    used,
+                    sources,
                 )
             except MCPConfigError as exc:
                 diagnostics.append(f"MCP server {server_name!r} skipped: {exc}")
