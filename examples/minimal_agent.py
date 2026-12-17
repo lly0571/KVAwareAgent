@@ -42,11 +42,14 @@ from agent_core.agent import (
     agent_loop,
 )
 from agent_core.agent.context import ContextBudget, ContextManager
+from agent_core.agent.types import StreamFn
 from agent_core.ai import (
     AIClient,
+    Context,
     ImageContent,
     InputContent,
     ModelRef,
+    RequestOptions,
     TextContent,
     ToolCall,
     UserMessage,
@@ -54,11 +57,17 @@ from agent_core.ai import (
     iter_content_blocks,
 )
 from agent_core.ai.compat import resolve_profile
+from agent_core.ai.events import StreamEvent
 from kvagent.prompts import (
     ProjectInstructionsError,
     SkillInfo,
     build_prompt,
     load_template,
+)
+from kvagent.router import (
+    NodePrefixIndex,
+    TurnHashObserver,
+    TurnObservation,
 )
 from kvagent.tools.coding.bash import create_bash_tool
 from kvagent.tools.coding.edit import create_edit_tool
@@ -197,6 +206,24 @@ def build_parser() -> argparse.ArgumentParser:
             "top-level mcpServers key; remote tools may have write access, "
             "preset restrictions only constrain built-in tools"
         ),
+    )
+    parser.add_argument(
+        "--kv-node",
+        default="local",
+        help=(
+            "Inference node that serves this run and owns the turn level "
+            "prefix records (default: local)"
+        ),
+    )
+    parser.add_argument(
+        "--turn-hash-log",
+        type=Path,
+        help="Append one JSON line per main request with the prefix prediction",
+    )
+    parser.add_argument(
+        "--no-turn-hash",
+        action="store_true",
+        help="Disable turn level prefix observation; --turn-hash-log is ignored",
     )
     return parser
 
@@ -809,6 +836,27 @@ class _OutputRenderer:
                     )
 
 
+def _turn_hash_line(observation: TurnObservation, err: TextIO, enabled: bool) -> None:
+    """Print one prefix prediction on stderr when context details are shown."""
+    if not enabled:
+        return
+    if observation.skipped is not None:
+        detail = f"skipped={observation.skipped}"
+    else:
+        cache = (
+            "unreported"
+            if observation.cache_read_tokens is None
+            else str(observation.cache_read_tokens)
+        )
+        detail = (
+            f"depth={len(observation.chain) - 1} "
+            f"shared={observation.logical_shared_tokens}"
+            f"/{observation.estimated_input_tokens} "
+            f"cache_read={cache} recorded={int(observation.recorded)}"
+        )
+    print(f"[turn-hash] #{observation.sequence} {detail}", file=err)
+
+
 @asynccontextmanager
 async def _maybe_mcp_tools(
     config: MCPConfig | None,
@@ -857,6 +905,9 @@ async def run_question(
     user_skills_dir: Path | None = None,
     mcp_config: MCPConfig | None = None,
     clock: Callable[[], float] | None = None,
+    turn_hash: bool = True,
+    kv_node: str = "local",
+    turn_hash_log: Path | None = None,
 ) -> int:
     """Run one question through the agent loop and return a process exit code.
 
@@ -896,6 +947,12 @@ async def run_question(
             built-in tools keep working. ``None`` never touches MCP.
         clock: Monotonic clock used to measure tool elapsed time; defaults to
             :func:`time.monotonic`. Tests can inject a controlled clock.
+        turn_hash: Observe the turn level hash of each main request against an
+            in-memory node index. Prediction only: requests, order and results
+            are unchanged, and inputs containing images are skipped.
+        kv_node: Node id owning the prefix records of this run.
+        turn_hash_log: File receiving one JSON line of prediction and backend
+            cache feedback per main request.
 
     Returns:
         ``0`` when the run completed with a final answer, ``1`` for model or
@@ -1003,12 +1060,32 @@ async def run_question(
         system = snapshot.system_text
         bound = client.bind(ref)
 
-        def main_stream(context: Any, options: Any) -> Any:
-            if max_output_tokens is None:
-                return bound(context, options)
-            return bound(context, replace(options, max_output_tokens=max_output_tokens))
+        observed_stream: StreamFn = bound
+        if turn_hash:
 
-        profile = resolve_profile(config, provider_id=ref.provider_id)
+            def emit_turn(observation: TurnObservation) -> None:
+                if turn_hash_log is not None:
+                    with turn_hash_log.open("a", encoding="utf-8") as handle:
+                        handle.write(json.dumps(observation.to_dict()) + "\n")
+                _turn_hash_line(observation, err, show_context)
+
+            observer = TurnHashObserver(
+                index=NodePrefixIndex(),
+                node_id=kv_node,
+                isolation=snapshot.namespace,
+                config=config,
+                provider_id=ref.provider_id,
+                sink=emit_turn,
+            )
+            observed_stream = observer.wrap(bound)
+
+        def main_stream(
+            context: Context, options: RequestOptions
+        ) -> AsyncIterator[StreamEvent]:
+            if max_output_tokens is not None:
+                options = replace(options, max_output_tokens=max_output_tokens)
+            return observed_stream(context, options)
+
         manager: ContextManager | None = None
         if budget is not None and not no_compact:
             manager = ContextManager(
@@ -1017,7 +1094,7 @@ async def run_question(
                 summarize_template=load_template("summarize.md"),
                 update_summary_template=load_template("update_summary.md"),
                 protocol=getattr(config, "api", None),
-                profile=profile,
+                profile=resolve_profile(config, provider_id=ref.provider_id),
                 namespace=snapshot.namespace,
                 prefix_hash=snapshot.prefix_hash,
             )
@@ -1110,6 +1187,9 @@ async def _run_cli(
                 show_context=args.show_context,
                 enable_skills=not args.no_skills,
                 mcp_config=mcp_config,
+                turn_hash=not args.no_turn_hash,
+                kv_node=args.kv_node,
+                turn_hash_log=args.turn_hash_log,
             )
         async with AIClient.from_yaml(args.models) as opened:
             return await run_question(
@@ -1132,6 +1212,9 @@ async def _run_cli(
                 show_context=args.show_context,
                 enable_skills=not args.no_skills,
                 mcp_config=mcp_config,
+                turn_hash=not args.no_turn_hash,
+                kv_node=args.kv_node,
+                turn_hash_log=args.turn_hash_log,
             )
     finally:
         if tavily is not None:

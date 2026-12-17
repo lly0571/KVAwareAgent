@@ -1661,3 +1661,173 @@ def test_renderer_hides_controls_and_credentials_in_tool_names():
     assert "abc123" not in text
     assert "[redacted]" in text
     assert text.count("#1") == 2
+
+
+def _turn_hash_client(room: str):
+    return make_client(
+        {
+            "chat": [
+                FauxChatScript(
+                    tool_calls=[
+                        {
+                            "id": "call-1",
+                            "name": "read",
+                            "arguments": {"path": "notes.txt"},
+                        }
+                    ]
+                ),
+                FauxChatScript(text=room),
+            ]
+        }
+    )
+
+
+def test_turn_hash_log_records_prefix_prediction_per_request(tmp_path):
+    room = write_notes(tmp_path)
+    client, _ = _turn_hash_client(room)
+    log = tmp_path / "turns.jsonl"
+
+    code = main(
+        [
+            "--workspace",
+            str(tmp_path),
+            "--provider",
+            "faux",
+            "--model",
+            "chat",
+            "--kv-node",
+            "gpu-7",
+            "--show-context",
+            "--turn-hash-log",
+            str(log),
+            "Which room?",
+        ],
+        client=client,
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+
+    assert code == 0
+    lines = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 2
+    cold, continued = lines
+    assert cold["match_depth"] == -1 and cold["logical_shared_tokens"] == 0
+    assert cold["recorded"] is True and cold["chain_depth"] == 1
+    # The continuation shares the whole first request with the node.
+    assert continued["chain_depth"] == 2 and continued["match_depth"] == 1
+    assert continued["match_hash"] == cold["node_hash"]
+    assert continued["logical_shared_tokens"] == cold["input_tokens"] > 0
+    assert continued["cache_read_tokens"] is None
+    for payload in lines:
+        assert payload["skipped"] is None and payload["expected_cached_tokens"] is None
+
+
+def test_turn_hash_lines_and_switch(tmp_path):
+    room = write_notes(tmp_path)
+    log = tmp_path / "turns.jsonl"
+
+    def run(*extra: str) -> tuple[str, str]:
+        client, _ = _turn_hash_client(room)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        code = main(
+            [
+                "--workspace",
+                str(tmp_path),
+                "--provider",
+                "faux",
+                "--model",
+                "chat",
+                "--show-context",
+                *extra,
+                "Which room?",
+            ],
+            client=client,
+            stdout=stdout,
+            stderr=stderr,
+        )
+        assert code == 0
+        return stdout.getvalue(), stderr.getvalue()
+
+    enabled_out, enabled_err = run("--turn-hash-log", str(log))
+    assert re.search(
+        r"\[turn-hash\] #0 depth=1 shared=0/\d+ cache_read=unreported recorded=1",
+        enabled_err,
+    )
+    assert re.search(
+        r"\[turn-hash\] #1 depth=2 shared=10/\d+ cache_read=unreported recorded=1",
+        enabled_err,
+    )
+    assert log.exists()
+
+    log.unlink()
+    disabled_out, disabled_err = run("--no-turn-hash", "--turn-hash-log", str(log))
+    assert disabled_out == enabled_out
+    assert "[turn-hash]" not in disabled_err
+    assert not log.exists()
+
+
+async def test_turn_hash_log_survives_cancellation_during_second_request(tmp_path):
+    started = asyncio.Event()
+
+    async def block_second_request(_delay: float):
+        started.set()
+        await asyncio.Event().wait()
+
+    write_notes(tmp_path)
+    log = tmp_path / "turns.jsonl"
+    client, provider = make_client(
+        {
+            "chat": [
+                FauxChatScript(
+                    tool_calls=[
+                        {
+                            "name": "read",
+                            "arguments": {"path": "notes.txt"},
+                            "id": "call-1",
+                        }
+                    ]
+                ),
+                FauxChatScript(text="partial", delay=1),
+            ]
+        }
+    )
+    provider.sleep = block_second_request
+    task = asyncio.create_task(
+        run_question(
+            "Which room?",
+            client=client,
+            ref=CHAT,
+            workspace=tmp_path,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+            turn_hash_log=log,
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        assert json.loads(log.read_text(encoding="utf-8"))["recorded"] is True
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    first, cancelled = [
+        json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()
+    ]
+    assert first["sequence"] == 0 and first["recorded"]
+    assert cancelled["sequence"] == 1 and not cancelled["recorded"]
+    assert cancelled["match_hash"] == first["node_hash"]
+
+
+async def test_turn_hash_log_write_failure_keeps_answer(tmp_path):
+    client, _ = make_client({"chat": FauxChatScript(text="ok")})
+    stdout = io.StringIO()
+    code = await run_question(
+        "Question",
+        client=client,
+        ref=CHAT,
+        workspace=tmp_path,
+        stdout=stdout,
+        stderr=io.StringIO(),
+        turn_hash_log=tmp_path,
+    )
+    assert code == 0 and stdout.getvalue() == "ok\n"

@@ -14,7 +14,7 @@ KVAwareAgent 是面向个人自托管推理的 Python Agent 运行时。用户�
 | [04 · 工具与 MCP](modules/04-tools.md) | 已实现工作区 `read / grep / write / edit / bash` 与 Research `web_search / web_fetch`、`read` 的文本分页和图片分支、[Skills 发现与 `read_skill`](../src/kvagent/tools/skills/discovery.py)、显式配置的 Streamable HTTP MCP 工具（见 [Phase 3 验收记录](acceptance/phase3-skills-mcp.md)）；MCP 客户端池后置 |
 | [05 · 会话与 SQLite](modules/05-runtime.md) | 谁持有执行状态，哪些信息需要保存，何时回收资源 |
 | [06 · 单卡 KV 准入](modules/06-admission.md) | 怎样根据负载动态调整并发，如何处理等待、误差与过载 |
-| [07 · 节点与云端路由](modules/07-routing.md) | 多节点如何选择，何时允许外溢，如何约束费用与配额 |
+| [07 · 节点与云端路由](modules/07-routing.md) | 多节点如何选择，何时允许外溢，如何约束费用与配额。已实现的[轮次级前缀哈希与节点索引](../src/kvagent/router/README.md) 只记录预测，不参与排序或准入 |
 | [08 · CLI、WebUI 与外部接入](modules/08-interfaces.md) | 不同入口如何共享会话、指令和事件 |
 | [09 · 可观测性与评测](modules/09-evaluation.md) | 如何验证 Pi 行为、Agent 质量和调度收益 |
 
