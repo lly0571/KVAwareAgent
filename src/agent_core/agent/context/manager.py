@@ -15,11 +15,13 @@ from typing import cast
 from agent_core.agent.context.compaction import (
     compact,
     current_request_index,
+    history_digest,
     project_messages,
     user_text_only,
 )
 from agent_core.agent.context.estimation import HeuristicTokenEstimator, TokenEstimator
 from agent_core.agent.context.types import (
+    CheckpointCommitFn,
     CompactionRecord,
     ContextBudget,
     ContextBudgetError,
@@ -34,6 +36,7 @@ from agent_core.ai.types import (
     Context,
     Message,
     ToolDefinition,
+    ToolResultMessage,
     Usage,
     UserMessage,
 )
@@ -45,13 +48,56 @@ from agent_core.ai.utils.serialize import (
     canonical_json,
     context_digest,
     serialize_message,
+    validate_history,
 )
 
-__all__ = ["ContextManager"]
+__all__ = ["ContextManager", "validate_checkpoint"]
 
 
 def _serialize_messages(messages: Sequence[Message]) -> tuple[str, ...]:
     return tuple(canonical_json(serialize_message(message)) for message in messages)
+
+
+def validate_checkpoint(
+    checkpoint: ContextCheckpoint,
+    messages: Sequence[Message],
+    *,
+    prefix_hash: str | None = None,
+) -> bool:
+    """Report whether a stored checkpoint still matches committed history.
+
+    Args:
+        checkpoint: Checkpoint to validate.
+        messages: Complete committed original history.
+        prefix_hash: Expected static prefix hash, when known.
+
+    Returns:
+        ``True`` only when the version, summary, coverage boundary,
+        covered-history digest and optional static prefix are valid.
+    """
+    if (
+        not isinstance(checkpoint.version, int)
+        or isinstance(checkpoint.version, bool)
+        or checkpoint.version < 1
+    ):
+        return False
+    if not checkpoint.summary.strip():
+        return False
+    end = checkpoint.covered_until
+    if (
+        not isinstance(end, int)
+        or isinstance(end, bool)
+        or end <= 0
+        or end > len(messages)
+    ):
+        return False
+    if prefix_hash is not None and checkpoint.prefix_hash != prefix_hash:
+        return False
+    if end < len(messages) and isinstance(messages[end], ToolResultMessage):
+        return False
+    if not checkpoint.covered_digest:
+        return False
+    return checkpoint.covered_digest == history_digest(messages[:end])
 
 
 @dataclass(frozen=True)
@@ -109,6 +155,8 @@ class ContextManager:
         prefix_hash: Explicit static prefix hash, for example from
             ``PromptSnapshot.prefix_hash``. When omitted it is computed from
             the system text, tool definitions and ``namespace``.
+        commit_checkpoint: Optional callback awaited before a new compaction
+            checkpoint replaces the active one.
     """
 
     def __init__(
@@ -124,6 +172,7 @@ class ContextManager:
         replay_thinking: bool | None = None,
         namespace: str | None = None,
         prefix_hash: str | None = None,
+        commit_checkpoint: CheckpointCommitFn | None = None,
     ) -> None:
         if not summarize_template.strip() or not update_summary_template.strip():
             raise ValueError("summary templates must be non-empty")
@@ -147,7 +196,9 @@ class ContextManager:
         self.replay_thinking = self._profile.replay_thinking
         self.namespace = namespace
         self._explicit_prefix_hash = prefix_hash
+        self._commit_checkpoint = commit_checkpoint
         self._checkpoint: ContextCheckpoint | None = None
+        self._version_floor = 0
         self._anchor: _Anchor | None = None
         self._last_history: tuple[str, ...] | None = None
         self._last_static_digest: str | None = None
@@ -159,6 +210,75 @@ class ContextManager:
     @property
     def checkpoint(self) -> ContextCheckpoint | None:
         """Currently committed checkpoint, if any."""
+        return self._checkpoint
+
+    def set_checkpoint_commit(self, commit: CheckpointCommitFn | None) -> None:
+        """Replace the checkpoint commit callback used by later compactions."""
+        self._commit_checkpoint = commit
+
+    def restore_checkpoint(
+        self,
+        checkpoint: ContextCheckpoint | None,
+        history: Sequence[Message],
+        *,
+        max_version: int = 0,
+        prefix_hash: str | None = None,
+        namespace: str | None = None,
+    ) -> ContextCheckpoint | None:
+        """Install a previously committed checkpoint when it is still valid.
+
+        Validity requires a matching static prefix, an in-range coverage
+        boundary on a complete message unit, and a matching digest of the
+        covered original messages. Invalid checkpoints are ignored and the
+        full history is used; the next compaction version still continues
+        after ``max_version``.
+
+        Args:
+            checkpoint: Stored checkpoint, or ``None``.
+            history: Complete committed original message history.
+            max_version: Highest checkpoint version ever stored for this
+                session, including invalid rows.
+            prefix_hash: Session prefix to use for restoration and subsequent
+                compactions. Defaults to the configured prefix.
+            namespace: Session namespace to bind for subsequent preparations.
+
+        Returns:
+            The active checkpoint after restoration, or ``None``.
+
+        Raises:
+            ConfigError: If the history itself violates message pairing.
+            ValueError: If ``max_version`` is not a non-negative integer.
+        """
+        if (
+            not isinstance(max_version, int)
+            or isinstance(max_version, bool)
+            or max_version < 0
+        ):
+            raise ValueError("max_version must be a non-negative integer")
+        messages = list(history)
+        validate_history(messages)
+        if checkpoint is not None and not isinstance(checkpoint, ContextCheckpoint):
+            raise ConfigError("checkpoint must be a ContextCheckpoint or None")
+        # A restored session starts a new history and static-prefix baseline,
+        # including when it has not created a checkpoint yet.
+        if prefix_hash is not None:
+            self._explicit_prefix_hash = prefix_hash
+        if namespace is not None:
+            self.namespace = namespace
+        self._last_history = None
+        self._last_static_digest = None
+        self._last_prefix_hash = None
+        self._prepared_key = None
+        self._version_floor = max(
+            max_version,
+            checkpoint.version if checkpoint is not None else 0,
+        )
+        self._anchor = None
+        self._checkpoint = None
+        if checkpoint is not None and validate_checkpoint(
+            checkpoint, messages, prefix_hash=self._explicit_prefix_hash
+        ):
+            self._checkpoint = checkpoint
         return self._checkpoint
 
     @property
@@ -186,6 +306,7 @@ class ContextManager:
     def _reset_checkpoint(self) -> None:
         self._checkpoint = None
         self._anchor = None
+        self._version_floor = 0
 
     def _static_tokens(
         self, system: str | None, tools: Sequence[ToolDefinition]
@@ -448,9 +569,18 @@ class ContextManager:
             summarize_template=self._summarize_template,
             update_summary_template=self._update_summary_template,
             trigger_reason=trigger,
+            version=max(
+                self._version_floor,
+                self._checkpoint.version if self._checkpoint is not None else 0,
+            )
+            + 1,
+            covered_source=list(context.messages),
         )
-        # Commit only after the new projection passes compaction validation.
+        # Persist before replacing the active checkpoint or emitting events.
+        if self._commit_checkpoint is not None:
+            await self._commit_checkpoint(new_checkpoint)
         self._checkpoint = new_checkpoint
+        self._version_floor = max(self._version_floor, new_checkpoint.version)
         self._anchor = None
         projected, serialized = self._current_projection(history)
         tokens_after = self.estimator.estimate_context(

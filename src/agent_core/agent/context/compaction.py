@@ -9,6 +9,7 @@ after the new projection validates, fits the budget and relieves pressure.
 from __future__ import annotations
 
 import copy
+import hashlib
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, fields
@@ -59,7 +60,11 @@ from agent_core.ai.utils.multimodal import (
     images_over_request_limit,
     validate_image_limits,
 )
-from agent_core.ai.utils.serialize import validate_history
+from agent_core.ai.utils.serialize import (
+    canonical_json,
+    serialize_message,
+    validate_history,
+)
 
 __all__ = [
     "SUMMARY_END",
@@ -67,6 +72,7 @@ __all__ = [
     "SUMMARY_TOOL_RESULT_LIMIT",
     "compact",
     "current_request_index",
+    "history_digest",
     "project_messages",
     "summary_user_message",
 ]
@@ -79,6 +85,17 @@ SUMMARY_END = "[End of context summary]"
 
 SUMMARY_TOOL_RESULT_LIMIT = 2000
 """Maximum characters kept per tool result in summary input text."""
+
+
+def history_digest(messages: Sequence[Message]) -> str:
+    """Return a stable digest of message content for checkpoint validation.
+
+    Only content-relevant fields are hashed, using the canonical request
+    serialization (response ids and usage are excluded; image bytes are
+    represented by their content digest).
+    """
+    payload = canonical_json([serialize_message(message) for message in messages])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -634,6 +651,8 @@ async def compact(
     summarize_template: str,
     update_summary_template: str,
     trigger_reason: str,
+    version: int | None = None,
+    covered_source: Sequence[Message] | None = None,
 ) -> tuple[ContextCheckpoint, CompactionRecord]:
     """Summarize the selected history and return one atomic checkpoint.
 
@@ -654,6 +673,14 @@ async def compact(
         summarize_template: First-summary prompt template.
         update_summary_template: Template that merges a previous summary.
         trigger_reason: Why compaction is being attempted.
+        version: Explicit checkpoint version to use. When omitted, a first
+            checkpoint with no active one starts at 1 and rolling updates
+            increment the active version. Restored sessions pass the next
+            version derived from the database maximum so invalidated versions
+            are never reused.
+        covered_source: Original committed messages used to compute the
+            covered-history digest. Defaults to ``history``; callers pass the
+            unprojected history when reasoning is stripped for the wire.
 
     Returns:
         The new checkpoint and its observable compaction record.
@@ -719,7 +746,8 @@ async def compact(
             "Compacted context still exceeds the context window; keeping the "
             "old checkpoint"
         )
-    version = 1 if checkpoint is None else checkpoint.version + 1
+    if version is None:
+        version = 1 if checkpoint is None else checkpoint.version + 1
     new_checkpoint = ContextCheckpoint(
         version=version,
         summary=summary,
@@ -728,6 +756,9 @@ async def compact(
         tokens_before=tokens_before,
         tokens_after=tokens_after,
         usage=usage,
+        covered_digest=history_digest(
+            (covered_source if covered_source is not None else history)[:boundary]
+        ),
     )
     record = CompactionRecord(
         version=version,

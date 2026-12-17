@@ -501,3 +501,67 @@ async def test_cancelled_child_stops_batch_before_pending_and_exclusive_calls():
     assert [e for e in events if isinstance(e, RunEnd)] == [
         RunEnd(RunStopReason.CANCELLED, 1)
     ]
+
+
+@pytest.mark.parametrize("value", [0, -1, True, float("inf"), float("nan")])
+async def test_invalid_tool_timeout(value):
+    with pytest.raises(ValueError, match="tool_timeout_s"):
+        await agent_loop(
+            [UserMessage("ask")], stream_fn=never_stream, tool_timeout_s=value
+        )
+
+
+async def test_timeout_returns_one_error_and_keeps_successful_sibling():
+    cleaned = asyncio.Event()
+
+    async def execute(args):
+        if args["path"] == "slow":
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaned.set()
+        return "ok"
+
+    batch = tool_batch(read_call("first", "slow"), read_call("second", "fast"))
+    result = await agent_loop(
+        [UserMessage("ask")],
+        stream_fn=scripted_stream([batch, final_answer()]),
+        tools=[make_tool("read", execute, concurrency_safe=True)],
+        tool_timeout_s=0.02,
+    )
+    assert cleaned.is_set()
+    assert result.stop_reason is RunStopReason.COMPLETED
+    results = [m for m in result.new_messages if isinstance(m, ToolResultMessage)]
+    assert [(m.tool_call_id, m.is_error) for m in results] == [
+        ("first", True),
+        ("second", False),
+    ]
+    assert "timed out" in results[0].content
+    assert results[1].content == "ok"
+
+
+async def test_bash_override_can_extend_the_loop_timeout(tmp_path):
+    from kvagent.tools.coding.bash import create_bash_tool
+
+    tool = create_bash_tool(tmp_path)
+    batch = tool_batch(
+        ToolCall(
+            id="short", name="bash", arguments={"command": "sleep 3"}, raw_arguments=""
+        ),
+        ToolCall(
+            id="long",
+            name="bash",
+            arguments={"command": "sleep 0.12 && echo done", "timeout": 2},
+            raw_arguments="",
+        ),
+    )
+    result = await agent_loop(
+        [UserMessage("ask")],
+        stream_fn=scripted_stream([batch, final_answer()]),
+        tools=[tool],
+        tool_definitions=[tool.definition],
+        tool_timeout_s=0.06,
+    )
+    results = [m for m in result.new_messages if isinstance(m, ToolResultMessage)]
+    assert results[0].is_error and "timed out" in results[0].content
+    assert not results[1].is_error and "done" in results[1].content

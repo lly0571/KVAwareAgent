@@ -7,10 +7,11 @@ stop reasons, the executable tool declaration and the run result.
 
 from __future__ import annotations
 
+import math
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any
+from typing import Any, Protocol
 
 from agent_core.ai.events import StreamEvent
 from agent_core.ai.types import (
@@ -20,6 +21,7 @@ from agent_core.ai.types import (
     Message,
     RequestOptions,
     ToolDefinition,
+    ToolResultMessage,
 )
 
 __all__ = [
@@ -29,7 +31,25 @@ __all__ = [
     "ContinueReason",
     "RunStopReason",
     "StreamFn",
+    "TurnCommit",
+    "TurnCommitFn",
+    "DEFAULT_TOOL_TIMEOUT_S",
+    "validate_tool_timeout",
 ]
+
+
+DEFAULT_TOOL_TIMEOUT_S = 300.0
+
+
+def validate_tool_timeout(seconds: float) -> None:
+    """Reject invalid per-tool execution limits before accepting a run."""
+    if (
+        isinstance(seconds, bool)
+        or not isinstance(seconds, (int, float))
+        or not math.isfinite(seconds)
+        or seconds <= 0
+    ):
+        raise ValueError("tool_timeout_s must be a positive finite number")
 
 
 class AgentPhase(StrEnum):
@@ -102,11 +122,14 @@ class AgentTool:
             preceding safe groups to finish and blocks later groups from
             starting. Tool implementations must still protect resources
             shared across sessions.
+        timeout_parameter: Optional validated argument through which the tool
+            enforces its own explicit deadline instead of the loop default.
     """
 
     definition: ToolDefinition
     execute: Callable[[dict[str, Any]], Awaitable[InputContent]]
     concurrency_safe: bool = False
+    timeout_parameter: str | None = None
 
 
 @dataclass(frozen=True)
@@ -130,3 +153,43 @@ class AgentLoopResult:
     stop_reason: RunStopReason
     final_message: AssistantMessage | None = None
     error: Exception | None = None
+
+
+@dataclass(frozen=True)
+class TurnCommit:
+    """Describe one complete turn waiting for durable commit.
+
+    The loop passes an isolated copy of every message. The commit callback
+    waits for the application transaction to finish and propagates failure;
+    the loop only updates its in-memory history after success.
+
+    Attributes:
+        turn: One-based logical turn number.
+        assistant: Complete assistant message for the turn.
+        results: Tool results paired with the assistant request, in call
+            order. Empty for a final answer.
+        context_version: Active context checkpoint version used for the turn.
+        stop_reason: ``None`` for a continuing turn, ``COMPLETED`` for a final
+            answer, or ``MAX_TURNS`` for a tool batch that exhausts the turn
+            budget.
+    """
+
+    turn: int
+    assistant: AssistantMessage
+    results: tuple[ToolResultMessage, ...]
+    context_version: int
+    stop_reason: RunStopReason | None
+
+
+class TurnCommitFn(Protocol):
+    """Await one turn transaction, propagating write failures to the loop."""
+
+    async def __call__(self, commit: TurnCommit) -> None:
+        """Persist one complete turn.
+
+        Args:
+            commit: Isolated turn payload.
+
+        Raises:
+            Exception: If the transaction cannot be committed.
+        """

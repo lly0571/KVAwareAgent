@@ -22,6 +22,8 @@ from agent_core.agent.types import (
     ContinueReason,
     RunStopReason,
     StreamFn,
+    TurnCommit,
+    TurnCommitFn,
 )
 
 __all__ = [
@@ -43,5 +45,7 @@ __all__ = [
     "ThinkingStart",
     "ToolEnd",
     "ToolStart",
+    "TurnCommit",
+    "TurnCommitFn",
     "agent_loop",
 ]

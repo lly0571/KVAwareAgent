@@ -10,7 +10,7 @@
           "type": "string"
         },
         "timeout": {
-          "description": "Timeout in seconds (optional, no default timeout)",
+          "description": "Timeout in seconds (optional, overrides the tool execution timeout)",
           "exclusiveMinimum": 0,
           "type": "number"
         }

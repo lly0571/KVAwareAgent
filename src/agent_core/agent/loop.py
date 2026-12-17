@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import copy
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import cast
 
 from jsonschema import Draft202012Validator, SchemaError
@@ -41,12 +41,16 @@ from agent_core.agent.events import (
     ToolStart,
 )
 from agent_core.agent.types import (
+    DEFAULT_TOOL_TIMEOUT_S,
     AgentLoopResult,
     AgentPhase,
     AgentTool,
     ContinueReason,
     RunStopReason,
     StreamFn,
+    TurnCommit,
+    TurnCommitFn,
+    validate_tool_timeout,
 )
 from agent_core.ai.errors import (
     AIError,
@@ -91,13 +95,22 @@ class _ToolRuntime:
     tools: dict[str, AgentTool]
     validators: dict[str, Draft202012Validator]
     definitions: tuple[ToolDefinition, ...]
+    timeout_s: float
 
 
-def _build_tool_snapshot(tools: Sequence[AgentTool]) -> _ToolRuntime:
+def _build_tool_snapshot(
+    tools: Sequence[AgentTool],
+    definitions: Sequence[ToolDefinition] | None,
+    timeout_s: float,
+) -> _ToolRuntime:
     """Validate declarations and copy the fixed tool snapshot.
 
     Args:
-        tools: Tools exposed to the model for this run.
+        tools: Executable tools available for this run.
+        timeout_s: Default per-call execution deadline in seconds.
+        definitions: Optional fixed model-facing declarations. When provided,
+            only tools whose names are declared here remain executable and
+            calls are validated against these schemas.
 
     Returns:
         Lookup tables for execution, argument validation and projection.
@@ -107,12 +120,15 @@ def _build_tool_snapshot(tools: Sequence[AgentTool]) -> _ToolRuntime:
     """
     entries: dict[str, AgentTool] = {}
     validators: dict[str, Draft202012Validator] = {}
-    definitions: list[ToolDefinition] = []
-    for tool in tools:
-        definition = tool.definition
+    snapshots: list[ToolDefinition] = []
+    declared_inputs = (
+        [tool.definition for tool in tools] if definitions is None else definitions
+    )
+    declared: dict[str, ToolDefinition] = {}
+    for definition in declared_inputs:
         if not definition.name or not definition.name.strip():
             raise ConfigError("tool name must be non-empty")
-        if definition.name in entries:
+        if definition.name in declared:
             raise ConfigError(f"duplicate tool name {definition.name!r}")
         schema = copy.deepcopy(definition.parameters)
         try:
@@ -126,17 +142,18 @@ def _build_tool_snapshot(tools: Sequence[AgentTool]) -> _ToolRuntime:
             description=definition.description,
             parameters=schema,
         )
-        entries[definition.name] = AgentTool(
-            definition=snapshot,
-            execute=tool.execute,
-            concurrency_safe=tool.concurrency_safe,
-        )
+        declared[definition.name] = snapshot
         validators[definition.name] = Draft202012Validator(schema)
-        definitions.append(snapshot)
+        snapshots.append(snapshot)
+    for tool in tools:
+        name = tool.definition.name
+        if name in declared and name not in entries:
+            entries[name] = replace(tool, definition=declared[name])
     return _ToolRuntime(
         tools=entries,
         validators=validators,
-        definitions=tuple(definitions),
+        definitions=tuple(snapshots),
+        timeout_s=timeout_s,
     )
 
 
@@ -287,6 +304,11 @@ async def _run_tool_call(call: ToolCall, runtime: _ToolRuntime) -> ToolResultMes
     """Validate and execute one tool call, converting failures to results."""
     entry = runtime.tools.get(call.name)
     if entry is None:
+        if call.name in runtime.validators:
+            return _error_result(
+                call,
+                f"Tool {call.name!r} is not available in this session",
+            )
         return _error_result(call, f"Unknown tool {call.name!r}")
     try:
         validation = _arguments_error(runtime.validators[call.name], call)
@@ -297,7 +319,25 @@ async def _run_tool_call(call: ToolCall, runtime: _ToolRuntime) -> ToolResultMes
     if validation is not None:
         return _error_result(call, validation)
     try:
-        output = await entry.execute(copy.deepcopy(call.arguments))
+        arguments = copy.deepcopy(call.arguments)
+        if (
+            entry.timeout_parameter
+            and arguments.get(entry.timeout_parameter) is not None
+        ):
+            # The executor validates and enforces its explicit override.
+            output = await entry.execute(arguments)
+        else:
+            deadline = asyncio.timeout(runtime.timeout_s)
+            try:
+                async with deadline:
+                    output = await entry.execute(arguments)
+            except TimeoutError:
+                if not deadline.expired():
+                    raise
+                return _error_result(
+                    call,
+                    f"Tool {call.name!r} timed out after {runtime.timeout_s:g} seconds",
+                )
     except Exception as exc:
         detail = str(exc) or type(exc).__name__
         return _error_result(call, f"Tool {call.name!r} failed: {detail}")
@@ -426,11 +466,14 @@ async def agent_loop(
     *,
     stream_fn: StreamFn,
     tools: Sequence[AgentTool] = (),
+    tool_definitions: Sequence[ToolDefinition] | None = None,
     system: str | None = None,
     max_turns: int = 15,
     max_tool_concurrency: int = 4,
+    tool_timeout_s: float = DEFAULT_TOOL_TIMEOUT_S,
     on_event: EventCallback | None = None,
     transform_context: ContextTransformFn | None = None,
+    commit_turn: TurnCommitFn | None = None,
 ) -> AgentLoopResult:
     """Run a bounded multi-turn agent conversation.
 
@@ -445,9 +488,17 @@ async def agent_loop(
         messages: Conversation history including the latest user input.
         stream_fn: Synchronous factory for one Chat stream, such as
             ``client.bind(ref)``. It receives the request context and options.
-        tools: Tools available to the model for this run.
+        tools: Executable tools available to the model for this run.
+        tool_definitions: Optional fixed model-facing declarations. When
+            provided, the model and context strategy see exactly these
+            definitions while ``tools`` only supplies execution functions;
+            declared tools without an executable entry fail with an
+            unavailable-tool error. Declarations absent from ``tools`` are
+            ignored for execution. When omitted, declarations come from
+            ``tools`` as before.
         system: System prompt text placed before the history.
         max_turns: Maximum number of logical model calls. Must be positive.
+        tool_timeout_s: Positive finite execution timeout per call, excluding queue time.
         max_tool_concurrency: Maximum number of concurrency-safe calls
             running at once inside one safe group. Must be positive.
         on_event: Optional observer callback for ordered notifications.
@@ -457,6 +508,10 @@ async def agent_loop(
             :class:`PreparedContext`; the loop preserves the original system
             text and tool snapshot and validates the projected history again.
             When omitted, the complete committed history is sent unchanged.
+        commit_turn: Optional application callback awaited at each complete
+            turn boundary with an isolated copy of the assistant message and
+            its tool results. History is updated only after it succeeds; a
+            raised exception stops the run before any later turn starts.
 
     Returns:
         The newly committed messages, turn count, stop reason and final
@@ -465,7 +520,7 @@ async def agent_loop(
 
     Raises:
         ValueError: If ``max_turns`` or ``max_tool_concurrency`` is not a
-            positive integer.
+            positive integer, or the per-call timeout is invalid.
         ConfigError: If the input history is invalid or tool declarations are
             invalid or duplicated.
         asyncio.CancelledError: If the surrounding task is cancelled. The
@@ -480,9 +535,10 @@ async def agent_loop(
         or max_tool_concurrency < 1
     ):
         raise ValueError("max_tool_concurrency must be a positive integer")
+    validate_tool_timeout(tool_timeout_s)
     history = list(messages)
     validate_history(history)
-    runtime = _build_tool_snapshot(tools)
+    runtime = _build_tool_snapshot(tools, tool_definitions, tool_timeout_s)
 
     new_messages: list[Message] = []
     turns = 0
@@ -493,6 +549,34 @@ async def agent_loop(
     current_phase = AgentPhase.IDLE
     recovered_in_turn = False
     rejected_messages: list[Message] | None = None
+    context_version = 0
+
+    async def commit_and_record(
+        *,
+        turn: int,
+        assistant: AssistantMessage,
+        results: Sequence[ToolResultMessage],
+        stop_reason: RunStopReason | None,
+    ) -> Exception | None:
+        """Persist one complete turn before exposing it to later turns."""
+        if commit_turn is not None:
+            try:
+                await commit_turn(
+                    TurnCommit(
+                        turn=turn,
+                        assistant=copy.deepcopy(assistant),
+                        results=tuple(copy.deepcopy(result) for result in results),
+                        context_version=context_version,
+                        stop_reason=stop_reason,
+                    )
+                )
+            except Exception as exc:
+                return exc
+        history.append(assistant)
+        history.extend(results)
+        new_messages.append(assistant)
+        new_messages.extend(results)
+        return None
 
     async def enter(phase: AgentPhase, reason: ContinueReason | None = None) -> None:
         nonlocal current_phase
@@ -543,6 +627,7 @@ async def agent_loop(
                     error = exc
                     stop_reason = RunStopReason.ERROR
                     break
+                context_version = int(prepared.context_version)
                 if preparing_recovery and list(prepared.messages) == rejected_messages:
                     # A custom transform may not implement overflow recovery.
                     # Surface the original error instead of replaying its input.
@@ -637,8 +722,16 @@ async def agent_loop(
                     )
                     stop_reason = RunStopReason.ERROR
                     break
-                history.append(message)
-                new_messages.append(message)
+                failure = await commit_and_record(
+                    turn=logical_turn,
+                    assistant=message,
+                    results=(),
+                    stop_reason=RunStopReason.COMPLETED,
+                )
+                if failure is not None:
+                    error = failure
+                    stop_reason = RunStopReason.ERROR
+                    break
                 stop_reason = RunStopReason.COMPLETED
                 break
             if message.stop_reason == "tool_calls":
@@ -661,11 +754,18 @@ async def agent_loop(
                     on_event=on_event,
                     max_concurrency=max_tool_concurrency,
                 )
-                history.append(message)
-                history.extend(results)
-                new_messages.append(message)
-                new_messages.extend(results)
-                if turns >= max_turns:
+                exhausted = turns >= max_turns
+                failure = await commit_and_record(
+                    turn=logical_turn,
+                    assistant=message,
+                    results=results,
+                    stop_reason=RunStopReason.MAX_TURNS if exhausted else None,
+                )
+                if failure is not None:
+                    error = failure
+                    stop_reason = RunStopReason.ERROR
+                    break
+                if exhausted:
                     stop_reason = RunStopReason.MAX_TURNS
                     break
                 continue_reason = ContinueReason.TOOL_RESULTS
@@ -684,11 +784,18 @@ async def agent_loop(
                         turn=logical_turn,
                         on_event=on_event,
                     )
-                    history.append(message)
-                    history.extend(results)
-                    new_messages.append(message)
-                    new_messages.extend(results)
-                    if turns >= max_turns:
+                    exhausted = turns >= max_turns
+                    failure = await commit_and_record(
+                        turn=logical_turn,
+                        assistant=message,
+                        results=results,
+                        stop_reason=RunStopReason.MAX_TURNS if exhausted else None,
+                    )
+                    if failure is not None:
+                        error = failure
+                        stop_reason = RunStopReason.ERROR
+                        break
+                    if exhausted:
                         stop_reason = RunStopReason.MAX_TURNS
                         break
                     continue_reason = ContinueReason.TOOL_RESULTS

@@ -16,6 +16,7 @@ from agent_core.ai.errors import AIError
 from agent_core.ai.types import AssistantMessage, Message, Usage
 
 __all__ = [
+    "CheckpointCommitFn",
     "CompactionRecord",
     "ContextBudget",
     "ContextBudgetError",
@@ -136,6 +137,9 @@ class ContextCheckpoint:
         tokens_after: Estimated full input tokens after compaction.
         usage: Aggregate usage across all successful summary stages that
             produced this checkpoint. Incomplete metrics remain unknown.
+        covered_digest: Digest of the original messages in the covered
+            range, used to validate a restored checkpoint against committed
+            history. Empty for checkpoints created before this field existed.
     """
 
     version: int
@@ -145,6 +149,22 @@ class ContextCheckpoint:
     tokens_before: int
     tokens_after: int
     usage: Usage
+    covered_digest: str = ""
+
+
+class CheckpointCommitFn(Protocol):
+    """Persist one newly validated checkpoint before it becomes active."""
+
+    async def __call__(self, checkpoint: ContextCheckpoint) -> None:
+        """Commit one checkpoint.
+
+        Args:
+            checkpoint: Validated checkpoint that replaces the previous one
+                only after this callback returns.
+
+        Raises:
+            Exception: If the checkpoint could not be committed.
+        """
 
 
 @dataclass(frozen=True)

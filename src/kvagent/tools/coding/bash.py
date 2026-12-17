@@ -81,7 +81,7 @@ _PARAMETERS: dict[str, Any] = {
         "timeout": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "description": "Timeout in seconds (optional, no default timeout)",
+            "description": "Timeout in seconds (optional, overrides the tool execution timeout)",
         },
     },
     "required": ["command"],
@@ -437,4 +437,5 @@ def create_bash_tool(workspace: Path) -> AgentTool:
             parameters=_PARAMETERS,
         ),
         execute=execute,
+        timeout_parameter="timeout",
     )
