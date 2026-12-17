@@ -53,7 +53,7 @@ from agent_core.ai import (
     extract_text,
     iter_content_blocks,
 )
-from agent_core.ai.compat import get_compat
+from agent_core.ai.compat import resolve_profile
 from kvagent.prompts import (
     ProjectInstructionsError,
     SkillInfo,
@@ -1008,21 +1008,16 @@ async def run_question(
                 return bound(context, options)
             return bound(context, replace(options, max_output_tokens=max_output_tokens))
 
+        profile = resolve_profile(config, provider_id=ref.provider_id)
         manager: ContextManager | None = None
         if budget is not None and not no_compact:
-            profile_id = getattr(config, "profile", None)
-            replay_thinking = (
-                get_compat(profile_id).replay_thinking
-                if profile_id is not None
-                else False
-            )
             manager = ContextManager(
                 budget=budget,
                 stream_fn=bound,
                 summarize_template=load_template("summarize.md"),
                 update_summary_template=load_template("update_summary.md"),
                 protocol=getattr(config, "api", None),
-                replay_thinking=replay_thinking,
+                profile=profile,
                 namespace=snapshot.namespace,
                 prefix_hash=snapshot.prefix_hash,
             )

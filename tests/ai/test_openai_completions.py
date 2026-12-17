@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
@@ -11,7 +12,9 @@ import pytest
 from agent_core.ai.api.openai_completions import (
     OpenAICompletionsAdapter,
     build_request_body,
+    wire_projection,
 )
+from agent_core.ai.compat import resolve_profile
 from agent_core.ai.errors import (
     APIStatusError,
     APITimeoutError,
@@ -394,7 +397,10 @@ def test_example_qwen4_presets(name, level, sampling):
     body = build_request_body(
         config, Context(messages=[UserMessage("go")]), RequestOptions()
     )
-    assert body["chat_template_kwargs"] == {"reasoning_effort": level}
+    assert body["chat_template_kwargs"] == {
+        "reasoning_effort": level,
+        "preserve_thinking": True,
+    }
     assert "reasoning_effort" not in body
     assert (body["temperature"], body["top_p"], body["top_k"]) == sampling
 
@@ -415,7 +421,10 @@ async def test_qwen4_effort_wire_format_and_sampling():
             )
             assert isinstance(events[-1], StreamDone)
             body = recorder.bodies[-1]
-            assert body["chat_template_kwargs"] == {"reasoning_effort": level or "high"}
+            assert body["chat_template_kwargs"] == {
+                "reasoning_effort": level or "high",
+                "preserve_thinking": True,
+            }
             assert "reasoning_effort" not in body
             assert body["temperature"] == (0.7 if level == "off" else 1.0)
             assert body["top_p"] == (0.8 if level == "off" else 0.95)
@@ -664,10 +673,38 @@ def test_deepseek_replays_reasoning_content_in_tool_history():
         "content": "It is sunny.",
         "reasoning_content": "The tool says sunny.",
     }
-    plain = build_request_body(
-        ChatModelConfig(model="m", api="openai-completions"), context, RequestOptions()
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [None, "qwen-thinking-toggle", "qwen4-reasoning-effort", "openai-reasoning-effort"],
+)
+def test_default_replay_and_deployment_opt_out(profile):
+    config = ChatModelConfig(model="m", api="openai-completions", profile=profile)
+    context = Context(
+        messages=[
+            UserMessage("Z"),
+            AssistantMessage(
+                thinking="plan A", tool_calls=[ToolCall("a", "lookup", "{}")]
+            ),
+            ToolResultMessage("a", "lookup", "result A"),
+            AssistantMessage(content="answer B", thinking="plan B"),
+            UserMessage("Y"),
+        ]
     )
-    assert "reasoning_content" not in plain["messages"][1]
+    disabled = config.model_copy(update={"replay_thinking": False})
+    for model, expected in [
+        (config, ["plan A", "plan B"]),
+        (disabled, []),
+        (config, ["plan A", "plan B"]),
+    ]:
+        messages = build_request_body(model, context, RequestOptions())["messages"]
+        assert [
+            m["reasoning_content"] for m in messages if "reasoning_content" in m
+        ] == expected
+        assert messages == wire_projection(
+            context, profile=resolve_profile(model), inline_tool_images=False
+        )
 
 
 @pytest.mark.parametrize(
@@ -766,6 +803,278 @@ async def test_deepseek_streams_thinking_and_replays_it_next_turn():
         await provider.close()
 
 
+# ---------------------------------------------------------------------------
+# 5b. GPT-OSS harmony effort
+# ---------------------------------------------------------------------------
+
+_GPT_OSS_LEVELS = ["low", "medium", "high"]
+
+
+def gpt_oss_config(default: str = "medium") -> ChatModelConfig:
+    return ChatModelConfig(
+        model="m",
+        api="openai-completions",
+        profile="gpt-oss-reasoning-effort",
+        reasoning=ReasoningConfig(supported=list(_GPT_OSS_LEVELS), default=default),
+    )
+
+
+def test_example_gptoss_preset():
+    catalog = ModelCatalog.from_yaml(Path(__file__).parents[2] / "examples/models.yaml")
+    provider = catalog.provider_config("local-gptoss")
+    assert isinstance(provider, OpenAICompatibleProviderConfig)
+    assert provider.base_url == "http://localhost:18002/v1"
+    config = catalog.resolve(ModelRef("local-gptoss", "thinker")).config
+    assert isinstance(config, ChatModelConfig)
+    assert config.model == "gpt-oss-20b"
+    assert config.profile == "gpt-oss-reasoning-effort"
+    assert config.context_window == 131_072
+    assert config.max_output_tokens == 32_768
+    assert config.reasoning is not None
+    assert config.reasoning.supported == _GPT_OSS_LEVELS
+    assert config.reasoning.default == "medium"
+    body = build_request_body(
+        config, Context(messages=[UserMessage("go")]), RequestOptions()
+    )
+    assert body["reasoning_effort"] == "medium"
+    assert body["max_tokens"] == 32_768
+    assert body["stream_options"] == {"include_usage": True}
+    assert "chat_template_kwargs" not in body
+    # The profile sets no sampling defaults; the model card prescribes none.
+    assert "temperature" not in body
+    assert "top_p" not in body
+    assert "top_k" not in body
+
+
+@pytest.mark.parametrize("level", ["low", "medium", "high", None])
+def test_gpt_oss_reasoning_effort_wire_levels(level):
+    body = build_request_body(
+        gpt_oss_config(),
+        Context(messages=[UserMessage("go")]),
+        RequestOptions(reasoning=level),
+    )
+    assert body["reasoning_effort"] == (level or "medium")
+    assert "chat_template_kwargs" not in body
+
+
+def test_gpt_oss_rejects_off_level_in_catalog():
+    # Harmony rejects reasoning_effort="none", so the profile maps no "off".
+    with pytest.raises(ConfigError, match="not mapped by profile"):
+        ModelCatalog.from_dict(
+            {
+                "providers": {
+                    "p": {
+                        "type": "openai-compatible",
+                        "base_url": "http://test/v1",
+                        "models": {
+                            "m": {
+                                "model": "gpt-oss-20b",
+                                "api": "openai-completions",
+                                "profile": "gpt-oss-reasoning-effort",
+                                "reasoning": {
+                                    "supported": ["off", "low"],
+                                    "default": "low",
+                                },
+                            }
+                        },
+                    }
+                }
+            }
+        )
+
+
+@pytest.mark.parametrize("effort", ["none", "minimal", "turbo"])
+def test_gpt_oss_finalize_rejects_backend_rejected_effort(effort):
+    # Without a reasoning section the effort can only arrive via extra_body.
+    config = ChatModelConfig(
+        model="m",
+        api="openai-completions",
+        profile="gpt-oss-reasoning-effort",
+        extra_body={"reasoning_effort": effort},
+    )
+    with pytest.raises(ConfigError, match="Unsupported gpt-oss reasoning_effort"):
+        build_request_body(
+            config, Context(messages=[UserMessage("go")]), RequestOptions()
+        )
+
+
+def test_gpt_oss_extra_body_conflicting_reasoning_raises():
+    with pytest.raises(ConfigError, match="reasoning overrides managed field"):
+        build_request_body(
+            gpt_oss_config(),
+            Context(messages=[UserMessage("go")]),
+            RequestOptions(extra_body={"reasoning_effort": "high"}),
+        )
+
+
+def test_gpt_oss_replays_across_final_and_leaves_harmony_rendering_to_server():
+    context = Context(
+        messages=[
+            UserMessage("go"),
+            AssistantMessage(
+                content="",
+                thinking="Need weather first.",
+                tool_calls=[
+                    ToolCall(
+                        id="call_1",
+                        name="get_weather",
+                        raw_arguments='{"city": "SF"}',
+                    )
+                ],
+            ),
+            ToolResultMessage(
+                tool_call_id="call_1", tool_name="get_weather", content="sunny"
+            ),
+        ],
+        tools=[ToolDefinition(name="get_weather", description="weather")],
+    )
+    config = gpt_oss_config()
+
+    def replayed():
+        messages = build_request_body(config, context, RequestOptions())["messages"]
+        assert messages == wire_projection(
+            context, profile=resolve_profile(config), inline_tool_images=False
+        )
+        assert all("reasoning_content" not in m for m in messages)
+        return [m["reasoning"] for m in messages if "reasoning" in m]
+
+    assert replayed() == ["Need weather first."]
+    context.messages.extend(
+        [
+            AssistantMessage(
+                content="Checking again.",
+                thinking="plan B",
+                tool_calls=[ToolCall("b", "get_weather", "{}")],
+            ),
+            ToolResultMessage("b", "get_weather", "sunny"),
+        ]
+    )
+    assert replayed() == ["Need weather first.", "plan B"]
+    context.messages.extend(
+        [
+            AssistantMessage(content="It is sunny.", thinking="The tool says sunny."),
+            UserMessage("And tomorrow?"),
+        ]
+    )
+    previous = ["Need weather first.", "plan B", "The tool says sunny."]
+    assert replayed() == previous
+    context.messages.extend(
+        [
+            AssistantMessage(
+                thinking="plan C", tool_calls=[ToolCall("c", "get_weather", "{}")]
+            ),
+            ToolResultMessage("c", "get_weather", "rainy"),
+        ]
+    )
+    assert replayed() == [*previous, "plan C"]
+    assert isinstance(context.messages[1], AssistantMessage)
+    assert context.messages[1].thinking == "Need weather first."
+
+
+@pytest.mark.parametrize(
+    ("profile", "field"),
+    [
+        ("gpt-oss-reasoning-effort", "reasoning"),
+        ("gpt-oss-reasoning-effort", "reasoning_content"),
+        ("qwen4-reasoning-effort", "reasoning"),
+        ("qwen-thinking-toggle", "reasoning_content"),
+        ("openai-reasoning-effort", "reasoning_text"),
+        (None, "reasoning"),
+    ],
+)
+async def test_replay_uses_stream_field_and_isolates_the_source(profile, field):
+    chunk = delta_chunk(content="answer", finish_reason="stop")
+    chunk["choices"][0]["delta"][field] = "plan"
+    entry = make_entry(profile=profile)
+    recorder = RequestRecorder()
+    provider = make_provider(recorder.handler_for([ok_handler(sse(chunk))]))
+    try:
+        history = Context(messages=[UserMessage("Z")])
+        first = await collect(ADAPTER, provider, entry, history, RequestOptions())
+        done = first[-1]
+        assert isinstance(done, StreamDone)
+        assert done.message.thinking == "plan"
+        history.messages.extend([done.message, UserMessage("Y")])
+        for target in [
+            entry,
+            replace(entry, ref=ModelRef("elsewhere", "m")),
+            replace(entry, config=entry.config.model_copy(update={"model": "other"})),
+            replace(
+                entry,
+                config=entry.config.model_copy(update={"api": "vllm-completions"}),
+            ),
+            entry,
+        ]:
+            await collect(ADAPTER, provider, target, history, RequestOptions())
+            wire = recorder.bodies[-1]["messages"]
+            expected = {"role": "assistant", "content": "answer"}
+            if target is entry:
+                expected[field] = "plan"
+            assert wire[1] == expected
+            assert wire == wire_projection(
+                history,
+                profile=resolve_profile(target.config, provider_id=target.provider_id),
+                inline_tool_images=target.config.api == "vllm-completions",
+            )
+        assert done.message.thinking == "plan"
+    finally:
+        await provider.close()
+
+
+def test_deepseek_missing_thinking_and_untrusted_replay_field():
+    context = Context(
+        messages=[
+            UserMessage("Z"),
+            AssistantMessage(content="ok", tool_calls=[ToolCall("a", "read", "{}")]),
+            ToolResultMessage("a", "read", "result"),
+            AssistantMessage(
+                content="visible",
+                thinking="plan",
+                provider_data={"reasoning_field": "content"},
+            ),
+        ]
+    )
+    messages = build_request_body(deepseek_config(), context, RequestOptions())[
+        "messages"
+    ]
+    assert messages[1]["reasoning_content"] == ""
+    assert messages[3]["reasoning_content"] == "plan"
+    assert messages[3]["content"] == "visible"
+
+
+async def test_gpt_oss_streams_reasoning_from_reasoning_field():
+    body = sse(
+        delta_chunk(reasoning="Need to think."),
+        delta_chunk(content="ok", finish_reason="stop"),
+    )
+    recorder = RequestRecorder()
+    provider = make_provider(recorder.handler_for([ok_handler(body)]))
+    try:
+        events = await collect(
+            ADAPTER,
+            provider,
+            make_entry(
+                profile="gpt-oss-reasoning-effort",
+                reasoning=ReasoningConfig(
+                    supported=list(_GPT_OSS_LEVELS), default="medium"
+                ),
+            ),
+            Context(messages=[UserMessage("go")]),
+            RequestOptions(),
+        )
+        names = [type(event).__name__ for event in events]
+        assert names.index("ThinkingStart") < names.index("ThinkingDelta")
+        assert names.index("ThinkingDelta") < names.index("ThinkingEnd")
+        assert names.index("ThinkingEnd") < names.index("TextStart")
+        done = events[-1]
+        assert isinstance(done, StreamDone)
+        assert done.message.thinking == "Need to think."
+        assert done.message.content == "ok"
+        assert recorder.bodies[-1]["reasoning_effort"] == "medium"
+    finally:
+        await provider.close()
+
+
 async def test_reasoning_default_on_uses_qwen_sampling() -> None:
     recorder = RequestRecorder()
     provider = make_provider(
@@ -780,6 +1089,7 @@ async def test_reasoning_default_on_uses_qwen_sampling() -> None:
     )
     body = recorder.bodies[0]
     assert body["chat_template_kwargs"]["enable_thinking"] is True
+    assert body["chat_template_kwargs"]["preserve_thinking"] is True
     assert body["temperature"] == 0.6
     assert body["top_p"] == 0.95
     assert body["top_k"] == 20

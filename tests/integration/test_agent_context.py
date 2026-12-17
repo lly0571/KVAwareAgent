@@ -121,7 +121,6 @@ async def test_local_model_reads_compacts_and_answers_with_random_fact(
         stream_fn=stream_fn,
         summarize_template=summary_template,
         update_summary_template=update_template,
-        replay_thinking=False,
         namespace=prompt.namespace,
         prefix_hash=prompt.prefix_hash,
     )

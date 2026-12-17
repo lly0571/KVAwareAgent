@@ -43,6 +43,12 @@ Provider 的 `type` 决定如何连接服务，模型的 `api` 决定如何收�
 `ModelRef(provider_id, model_id)` 定位 `providers[provider_id].models[model_id]`。示例中的 `local-chat.thinker` 和 `local-chat.fast` 都向服务发送 `model: Qwen4-35B-A3B-NVFP4`，各自保留独立的推理和采样默认值。配置时请按上表配对，当前目录加载阶段不会排除所有不兼容的组合。
 `ChatModelConfig.supports_images` 默认 `false`，与 `supports_tools` 独立，必须按部署显式开启；模型名或 `vllm-completions` 选择都不能推断视觉能力。
 
+### 历史推理回传
+
+默认回传同一 Provider、API 和后端模型产生的推理，沿用响应中的 `reasoning_content`、`reasoning` 或 `reasoning_text`。GPT-OSS 也会回传已结束轮次的推理，由服务端按 Harmony 协议处理。Qwen 的 `preserve_thinking` 控制服务端模板，客户端填充模板参数时默认开启。详见[模型适配与 Pi 行为对照](../../../docs/modules/01-llm.md)。
+
+若部署不接受历史推理字段，在模型条目中设置 `replay_thinking: false`。这不会关闭新推理的生成或流式接收。自行组装上下文管理器或前缀观测器时，用 `agent_core.ai.compat.resolve_profile(config, provider_id=ref.provider_id)` 取得与实际请求一致的 Profile。缺少来源记录的旧消息按同源处理，跨服务复用这类历史时应先移除推理。
+
 ### 选择推理档位
 
 [本地示例](../../../examples/models.yaml) 使用 [`qwen4-reasoning-effort`](compat/qwen.py)。CLI 默认选用 `fast`（`off`），`--model thinker` 默认使用 `high`。两者均支持 `off / low / high / xhigh`，可通过 `RequestOptions(reasoning="low")` 单次切换。Qwen4 接收 `chat_template_kwargs.reasoning_effort`，关闭时发送 `"off"`。模型在高档位也可能直接回答，`--show-thinking` 仅展示服务实际返回的推理文本。

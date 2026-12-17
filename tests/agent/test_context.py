@@ -44,6 +44,7 @@ from agent_core.ai import (
     Usage,
     UserMessage,
 )
+from agent_core.ai.compat import get_compat
 from agent_core.ai.errors import ContextOverflowError
 from agent_core.ai.providers.faux import FauxChatScript, FauxProvider
 from agent_core.ai.types import Message
@@ -256,7 +257,7 @@ def test_zero_usage_is_valid_anchor_but_missing_usage_falls_back():
     assert third.estimated_input_tokens == expected != second.estimated_input_tokens
 
 
-def test_usage_anchor_and_replay_thinking_for_qwen_and_deepseek():
+def test_usage_anchor_with_and_without_thinking_replay():
     client, _ = make_client({"chat": FauxChatScript(text="unused")})
     bound = client.bind(CHAT)
     estimator = HeuristicTokenEstimator()
@@ -307,6 +308,41 @@ def test_usage_anchor_and_replay_thinking_for_qwen_and_deepseek():
             + estimator.estimate_message(UserMessage("follow-up"))
         )
         assert (expected > without_replay) is replay
+
+
+async def test_gpt_oss_keeps_replayed_prefix_and_usage_anchor_across_final():
+    client, _ = make_client({"chat": FauxChatScript(text="unused")})
+    manager = ContextManager(
+        budget=ContextBudget.create(context_window=32768),
+        stream_fn=client.bind(CHAT),
+        profile=get_compat("gpt-oss-reasoning-effort"),
+        summarize_template="summarize",
+        update_summary_template="update",
+    )
+    plan = AssistantMessage(
+        thinking="plan A" * 100, tool_calls=[ToolCall("a", "read", "{}")]
+    )
+    context = Context(
+        messages=[UserMessage("Z"), plan, ToolResultMessage("a", "read", "result A")]
+    )
+    first = await manager.prepare(
+        context, turn=1, continue_reason=ContinueReason.TOOL_RESULTS
+    )
+    estimator = HeuristicTokenEstimator()
+    assert first.estimated_input_tokens == estimator.estimate_context(context)
+    final = AssistantMessage(
+        content="answer", thinking="plan B", usage=Usage(input_tokens=5000)
+    )
+    record_response(first, final)
+    context.messages.extend([final, UserMessage("Y")])
+    second = await manager.prepare(
+        context, turn=2, continue_reason=ContinueReason.INITIAL
+    )
+    assert second.estimated_input_tokens == 5000 + estimator.estimate_messages(
+        [final, UserMessage("Y")]
+    )
+    assert plan.thinking == "plan A" * 100
+    assert final.thinking == "plan B"
 
 
 def test_budget_boundary_allows_equal_and_rejects_over():

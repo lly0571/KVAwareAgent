@@ -15,7 +15,7 @@ AI Layer 为媒体写稿助手和 KVAwareAgent 提供同一套模型目录、Pro
 | `registry.py` | `API_REGISTRY` 与 `PROVIDER_REGISTRY`，以及四类适配器的 `Protocol`。Provider 类型与 API 协议分开注册 |
 | `providers/` | `openai-compatible`、`jina`、`typesafe` 与离线 `faux` 的工厂。工厂负责认证（`api_key_env`）、客户端复用和关闭 |
 | `api/` | `openai_completions`、`openai_embeddings`、`jina_rerank`、`typesafe_system_one`。每个适配器转换请求、流式增量、结果和错误，SDK 类型止于 `api/` |
-| `compat/` | `CompatProfile` 把 reasoning 档位映射为后端字段，并提供采样联动。内置 Qwen 开关、Qwen4、OpenAI 与 DeepSeek 推理档位配置 |
+| `compat/` | `CompatProfile` 把 reasoning 档位映射为后端字段，并提供采样联动。内置 Qwen 开关、Qwen4、OpenAI、GPT-OSS 与 DeepSeek 推理档位配置 |
 | `transport/` | `HttpTransport`（HTTPX 客户端、总超时预算、JSON 解析）、`RetryExecutor`（有上限的指数退避、`Retry-After`、截止时间）与统一错误分类 |
 | `types.py / events.py / errors.py` | 统一消息、请求选项、结果、用量、事件与错误层次，隔离第三方 SDK 类型 |
 | `utils/` | `serialize.py` 确定性上下文序列化与前缀摘要；`usage.py` 用量合并（缺失为 `None`，推理 token 不重复累加） |
@@ -121,11 +121,17 @@ Provider 类型同样查表：`openai-compatible`（SDK 客户端，`base_url` +
 | `low / high / xhigh` | 1.0 | 0.95 | 20 | 0.0 | 0.0 | 1.0 |
 | `off` | 0.7 | 0.8 | 20 | 0.0 | 1.5 | 1.0 |
 
-这些是 Profile 的采样默认值。示例 `fast` 显式配置的 `temperature=0, top_p=1, top_k=1` 继续优先。流式解析兼容 `delta.reasoning_content` 和 `delta.reasoning`。[上游编码器](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/encoding_qwen4.py) 的 `preserve_thinking` 控制模板如何保留收到的历史推理。当前客户端沿用原有策略，默认不把 `AssistantMessage.thinking` 写回请求。
+这些是 Profile 的采样默认值。示例 `fast` 显式配置的 `temperature=0, top_p=1, top_k=1` 继续优先。[上游编码器](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/main/encoding_qwen4.py) 的 `preserve_thinking` 控制模板如何保留收到的历史推理。[Qwen4 默认开启](https://huggingface.co/Qwen/Qwen4-35B-A3B#thinking-control)该选项。两个 Qwen Profile 在生成模板参数时默认填入 `preserve_thinking: true`，保留调用方显式设置的 `false`。
+
+客户端的 `replay_thinking` 控制历史消息是否携带已有的 `AssistantMessage.thinking`。所有内置 Chat Profile 和未指定 Profile 的兼容接口默认开启。可在单个模型配置中与 `profile` 同级设置 `replay_thinking: false`。这个开关独立于本轮推理档位和服务端的模板参数。前缀哈希和输入预算以客户端实际回传的历史为准，服务端模板还可能过滤字段。
+
+按 [Pi a56b83d2 的 Chat Completions 消息转换](https://github.com/earendil-works/pi/blob/a56b83d24fd53c77a2640c3e0680c3190661caa6/packages/ai/src/api/openai-completions.ts#L1232-L1308) 做离线行为对照。流式响应按 `reasoning_content`、`reasoning`、`reasoning_text` 的优先级提取增量。后续请求沿用首个非空增量的字段名，不重复发送同一段文本。参考 [Pi 的跨模型处理](https://github.com/earendil-works/pi/blob/a56b83d24fd53c77a2640c3e0680c3190661caa6/packages/ai/src/api/transform-messages.ts#L121-L139)，切换 Provider ID、API 或后端模型名时过滤来源不同的推理，保留正文和工具记录。本项目允许同一后端模型的不同配置别名复用。旧消息和手工构造的消息若无来源信息，默认视作同源并使用 Profile 的回传字段。该对照只涵盖普通文本推理，不涵盖 Pi 的 Responses API、加密推理或签名回放。
 
 [`openai-reasoning-effort`](../../src/agent_core/ai/compat/openai.py) 将档位写入 [Chat Completions 的 `reasoning_effort`](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create/)。可用值为 `none`、`minimal`、`low`、`medium`、`high`、`xhigh` 和 `max`。具体模型可能只支持其中几档，按部署能力填写 `reasoning.supported`。若要沿用统一的 `"off"`，需显式声明它，发送时映射为 `"none"`。省略整个 `reasoning` 段时，Profile 不添加该字段。该 Profile 不设置 Qwen 模板开关或采样默认值。
 
-[`deepseek-reasoning-effort`](../../src/agent_core/ai/compat/deepseek.py) 对应 [DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)。`off` 映射为顶层 `reasoning_effort: "none"`，`low / high / max` 原样发送；服务端在未提供控制字段时默认开启思考并使用 `high`。示例的 `deepseek/flash` 声明 `off / low / high / max` 并以 `high` 为默认。响应推理文本来自 `reasoning_content`。带 `tools` 时，DeepSeek 要求把历史 assistant 轮次的 `reasoning_content` 完整回传，Profile 在转换历史消息时保留该字段；未带 `tools` 时服务端会忽略它。Profile 还校验 `thinking.type` 与 `reasoning_effort` 的开关冲突，并拒绝 DeepSeek Chat Completions 不支持的 `top_k`。思考模式会忽略 `temperature`，适配器仍按模型配置或单次覆盖发送显式采样值。
+[`gpt-oss-reasoning-effort`](../../src/agent_core/ai/compat/gpt_oss.py) 对应 [gpt-oss](https://huggingface.co/openai/gpt-oss-20b) 的 harmony 格式。档位 `low / medium / high` 原样写入顶层 `reasoning_effort`。harmony 拒绝 `none` 与 `minimal`，因此该 Profile 不映射 `off`，部署需在 `reasoning.supported` 中只声明实际可用档位。模型卡未规定采样参数，Profile 不设采样默认值；需要确定性采样时在模型配置显式声明。GPT-OSS 同模型续轮沿用原始推理字段，缺少字段记录时使用 `reasoning`。客户端不因历史中已有最终回答而删除旧推理。[Harmony 渲染器](https://docs.vllm.ai/en/latest/api/vllm/entrypoints/openai/parser/harmony_utils/#vllm.entrypoints.openai.parser.harmony_utils.auto_drop_analysis_messages) 可在编码时移除上次 `final` 之前的 analysis。注意：vLLM 部署需同时启用 `--enable-auto-tool-choice` 和 `--tool-call-parser openai`（gpt-oss 的解析器注册名为 `openai`，映射到 harmony 的 `GptOssToolParser`）。缺少 `--enable-auto-tool-choice` 时工具解析器不会接入，harmony 的 `<|call|>` 标记会被当作 EOS，工具调用不会返回。
+
+[`deepseek-reasoning-effort`](../../src/agent_core/ai/compat/deepseek.py) 对应 [DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/)。`off` 映射为顶层 `reasoning_effort: "none"`，`low / high / max` 原样发送；服务端在未提供控制字段时默认开启思考并使用 `high`。示例的 `deepseek/flash` 声明 `off / low / high / max` 并以 `high` 为默认。响应推理文本来自 `reasoning_content`。带 `tools` 时，DeepSeek 要求把历史 assistant 轮次的 `reasoning_content` 完整回传，默认开启回传时，缺少该字段的助手消息补空字符串。未带 `tools` 时服务端会忽略它。Profile 还校验 `thinking.type` 与 `reasoning_effort` 的开关冲突，并拒绝 DeepSeek Chat Completions 不支持的 `top_k`。思考模式会忽略 `temperature`，适配器仍按模型配置或单次覆盖发送显式采样值。
 
 加载目录时检查 Profile 是否能映射所有声明的档位。调用时，`RequestOptions(reasoning="high")` 仅能选择模型已声明的档位。Chat 的 `extra_body` 与适配器生成的字段按路径合并。目标路径已是非字典值且新值不同时，在发送前报 `ConfigError`。相等则放行。切换思考档位会改变输入模板，应用需用 `utils.serialize.context_digest(context, namespace=...)` 重新计算复用边界。
 

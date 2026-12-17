@@ -130,6 +130,8 @@ class ChatModelConfig(ModelConfigBase):
         profile: Compat profile id that maps reasoning levels and sampling
             defaults to backend fields. ``None`` uses plain OpenAI behaviour
             and forbids reasoning overrides.
+        replay_thinking: Override history replay for this deployment. Defaults
+            to the profile policy for same-model history.
         supports_tools: Whether tool definitions may be sent.
         supports_images: Whether user and tool-result messages may contain
             image blocks. Declared explicitly per deployment; never inferred
@@ -145,6 +147,7 @@ class ChatModelConfig(ModelConfigBase):
     """
 
     profile: str | None = None
+    replay_thinking: bool | None = None
     supports_tools: bool = True
     supports_images: bool = False
     stream_usage: bool = True

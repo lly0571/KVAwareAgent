@@ -6,6 +6,7 @@
 # provider_id 与 model_id 由使用者命名；model 是实际发送给服务的模型名；
 # api 决定调用能力。能力不从模型名推断。
 
+# Chat 默认按 Profile 回传历史推理。部署不支持时，在模型条目中设置 replay_thinking: false。
 providers:
   local-chat:
     type: openai-compatible
@@ -59,19 +60,19 @@ providers:
           supported: ["off", "low", "high", "max"]
           default: "high"
 
-  # vLLM 本地服务的 MiniCPM。注意 18002 端口原为 local-rerank 使用。
-  local-minicpm:
+  local-gptoss:
     type: openai-compatible
     base_url: http://localhost:18002/v1
     models:
       thinker:
-        model: MiniCPM5-15B-A2.5B-GPTQ
+        model: gpt-oss-20b
         api: openai-completions
-        profile: qwen-thinking-toggle
+        profile: gpt-oss-reasoning-effort
         context_window: 131072
+        max_output_tokens: 32768
         reasoning:
-          supported: ["off", "on"]
-          default: "on"
+          supported: ["low", "medium", "high"]
+          default: "medium"
 
   local-embedding:
     type: openai-compatible

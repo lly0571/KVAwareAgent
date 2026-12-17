@@ -21,6 +21,7 @@ MODELS_YAML = Path(__file__).resolve().parents[2] / "examples" / "models.yaml"
 SERVICE_URLS = {
     "chat": "http://localhost:18001",
     "embedding": "http://localhost:18000",
+    "gptoss": "http://localhost:18002",
     "rerank": "http://localhost:18002",
     "decision": "http://localhost:8000",
 }

@@ -9,7 +9,7 @@ attempt), and keeps an optional usage anchor from the last matching request.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import cast
 
 from agent_core.agent.context.compaction import (
@@ -27,6 +27,7 @@ from agent_core.agent.context.types import (
     PreparedContext,
 )
 from agent_core.agent.types import ContinueReason, StreamFn
+from agent_core.ai.compat import CompatProfile, resolve_profile
 from agent_core.ai.errors import ConfigError
 from agent_core.ai.types import (
     AssistantMessage,
@@ -76,19 +77,17 @@ class _Feedback:
         self.manager._record_response(self, message)
 
 
-def _detect_protocol(stream_fn: object) -> str | None:
-    """Infer a chat API id from a BoundModel-like stream function."""
+def _bound_config(stream_fn: object) -> object | None:
+    """Look up the model configuration of a bound stream, if available."""
     ref = getattr(stream_fn, "ref", None)
     client = getattr(stream_fn, "client", None)
     resolve = getattr(client, "resolve", None)
     if ref is None or not callable(resolve):
         return None
     try:
-        config = getattr(resolve(ref), "config", None)
+        return getattr(resolve(ref), "config", None)
     except Exception:
         return None
-    api = getattr(config, "api", None)
-    return api if isinstance(api, str) else None
 
 
 class ContextManager:
@@ -103,8 +102,9 @@ class ContextManager:
         update_summary_template: Template that merges a previous summary.
         estimator: Replaceable token estimator; defaults to the byte-based
             heuristic estimator.
-        replay_thinking: Whether assistant reasoning is replayed on history
-            turns, taken from the active compat profile.
+        protocol: Chat API used for image accounting.
+        profile: Main request profile. Inferred from a bound model if omitted.
+        replay_thinking: Optional override of the profile's replay switch.
         namespace: Prompt namespace mixed into static prefix digests.
         prefix_hash: Explicit static prefix hash, for example from
             ``PromptSnapshot.prefix_hash``. When omitted it is computed from
@@ -120,7 +120,8 @@ class ContextManager:
         update_summary_template: str,
         estimator: TokenEstimator | None = None,
         protocol: str | None = None,
-        replay_thinking: bool = False,
+        profile: CompatProfile | None = None,
+        replay_thinking: bool | None = None,
         namespace: str | None = None,
         prefix_hash: str | None = None,
     ) -> None:
@@ -130,11 +131,20 @@ class ContextManager:
         self._stream_fn = stream_fn
         self._summarize_template = summarize_template
         self._update_summary_template = update_summary_template
-        self.protocol = protocol or _detect_protocol(stream_fn)
+        config = (
+            _bound_config(stream_fn) if protocol is None or profile is None else None
+        )
+        self.protocol = protocol or getattr(config, "api", None)
         self.estimator: TokenEstimator = estimator or HeuristicTokenEstimator(
             api=self.protocol or "openai-completions"
         )
-        self.replay_thinking = replay_thinking
+        self._profile = profile or resolve_profile(
+            config,
+            provider_id=getattr(getattr(stream_fn, "ref", None), "provider_id", None),
+        )
+        if replay_thinking is not None:
+            self._profile = replace(self._profile, replay_thinking=replay_thinking)
+        self.replay_thinking = self._profile.replay_thinking
         self.namespace = namespace
         self._explicit_prefix_hash = prefix_hash
         self._checkpoint: ContextCheckpoint | None = None
@@ -392,7 +402,9 @@ class ContextManager:
             ConfigError: If the history violates tool pairing rules.
         """
         del turn  # The manager's state is per history; turn labels belong to events.
-        history = list(context.messages)
+        # Checkpoint identity uses original history. Estimates and usage
+        # anchors follow the reasoning actually replayed to the target model.
+        history = self._profile.project_thinking(list(context.messages))
         if not isinstance(continue_reason, ContinueReason):
             raise ConfigError(f"unknown continue reason {continue_reason!r}")
         prefix_hash, _history_serialized = self._invalidate_for_position(context)

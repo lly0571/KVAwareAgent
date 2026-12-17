@@ -33,8 +33,9 @@ from openai.types.chat.chat_completion_chunk import (
 
 from agent_core.ai.api.openai_common import map_openai_error, usage_from_openai
 from agent_core.ai.compat import (
+    DEFAULT_PROFILE,
     CompatProfile,
-    get_compat,
+    resolve_profile,
     resolve_reasoning,
     resolve_sampling,
 )
@@ -92,9 +93,6 @@ from agent_core.ai.utils.multimodal import (
 from agent_core.ai.utils.usage import merge_usage, usage_from_details
 
 __all__ = ["OpenAICompletionsAdapter", "build_request_body", "wire_projection"]
-
-_DEFAULT_REASONING_FIELDS: tuple[str, ...] = ("reasoning_content", "reasoning")
-"""Reasoning delta fields checked when no compat profile is configured."""
 
 _FINISH_REASONS: Mapping[str, StopReason] = {
     "stop": "stop",
@@ -175,12 +173,17 @@ def _convert_blocks(content: InputContent) -> str | list[dict[str, Any]]:
 
 
 def _convert_assistant(
-    message: AssistantMessage, profile: CompatProfile | None
+    message: AssistantMessage, profile: CompatProfile
 ) -> dict[str, Any]:
     """Convert one assistant message into its OpenAI wire shape."""
     payload: dict[str, Any] = {"role": "assistant", "content": message.content}
-    if profile is not None and profile.replay_thinking and message.thinking:
-        payload[profile.replay_field] = message.thinking
+    if message.thinking:
+        source = (message.provider_data or {}).get("reasoning_field")
+        # Only a supported reasoning field may become a wire key.
+        key = source if source in profile.reasoning_fields else profile.replay_field
+        payload[key] = message.thinking
+    if profile.replay_thinking and profile.require_reasoning_content:
+        payload.setdefault("reasoning_content", "")
     if message.tool_calls:
         payload["tool_calls"] = [
             {
@@ -245,6 +248,8 @@ def _convert_messages(
     Synthetic messages never enter unified history, summaries or new_messages.
     """
     converted: list[dict[str, Any]] = []
+    profile = profile or DEFAULT_PROFILE
+    messages = profile.project_thinking(messages)
     index = 0
     while index < len(messages):
         message = messages[index]
@@ -374,7 +379,11 @@ def merge_extra_body(
 
 
 def build_request_body(
-    config: ChatModelConfig, context: Context, options: RequestOptions
+    config: ChatModelConfig,
+    context: Context,
+    options: RequestOptions,
+    *,
+    provider_id: str | None = None,
 ) -> dict[str, Any]:
     """Build the OpenAI chat-completions request body for one call.
 
@@ -386,6 +395,7 @@ def build_request_body(
         config: The validated chat model configuration.
         context: System text, tools and message history.
         options: Per-call overrides; explicit zeros are preserved.
+        provider_id: Provider instance used to isolate replayed reasoning.
 
     Returns:
         The request body, ready to send with ``stream=True``.
@@ -394,7 +404,7 @@ def build_request_body(
         ConfigError: If the configuration cannot serve this request.
     """
     validate_chat_request(config, context.messages, has_tools=bool(context.tools))
-    profile = get_compat(config.profile) if config.profile is not None else None
+    profile = resolve_profile(config, provider_id=provider_id)
     resolved = resolve_reasoning(config, options)
     sampling = resolve_sampling(config, options, resolved.level)
 
@@ -437,7 +447,7 @@ def build_request_body(
         merge_extra_body(body, options.extra_body, source="extra_body")
     if resolved.body:
         merge_extra_body(body, dict(resolved.body), source="reasoning")
-    if profile is not None and profile.finalize_body is not None:
+    if profile.finalize_body is not None:
         profile.finalize_body(body)
     return body
 
@@ -463,6 +473,7 @@ class _AttemptState:
 
     content: list[str] = field(default_factory=list)
     thinking: list[str] = field(default_factory=list)
+    reasoning_field: str | None = None
     text_started: bool = False
     text_ended: bool = False
     thinking_started: bool = False
@@ -597,9 +608,15 @@ class OpenAICompletionsAdapter:
             ConfigError: If the request cannot be built.
         """
         config = cast(ChatModelConfig, entry.config)
-        body = build_request_body(config, context, options)
+        body = build_request_body(
+            config, context, options, provider_id=entry.provider_id
+        )
         return self._run(
-            cast(OpenAICompatibleProvider, provider), config, body, options
+            cast(OpenAICompatibleProvider, provider),
+            config,
+            body,
+            options,
+            entry.provider_id,
         )
 
     async def _run(
@@ -608,6 +625,7 @@ class OpenAICompletionsAdapter:
         config: ChatModelConfig,
         body: dict[str, Any],
         options: RequestOptions,
+        provider_id: str,
     ) -> AsyncIterator[StreamEvent]:
         """Run the request with retries and yield stream events."""
         now = asyncio.get_running_loop().time
@@ -617,7 +635,7 @@ class OpenAICompletionsAdapter:
         policy = options.retry or provider.retry
         sleep = provider.sleep or asyncio.sleep
         executor = RetryExecutor(policy, sleep=sleep, now=now)
-        reasoning_fields = _reasoning_fields(config)
+        reasoning_fields = resolve_profile(config).reasoning_fields
 
         typed = {key: value for key, value in body.items() if key in _TYPED_PARAMS}
         extra = {key: value for key, value in body.items() if key not in _TYPED_PARAMS}
@@ -670,6 +688,7 @@ class OpenAICompletionsAdapter:
                         if isinstance(text, str) and text:
                             if not state.thinking_started:
                                 state.thinking_started = True
+                                state.reasoning_field = name
                                 yield ThinkingStart(attempt_id)
                             state.thinking.append(text)
                             has_output = True
@@ -790,6 +809,14 @@ class OpenAICompletionsAdapter:
                 stop_reason=state.stop_reason,
                 usage=usage,
                 response_id=state.response_id,
+                provider_data={
+                    "reasoning_field": state.reasoning_field,
+                    "reasoning_provider": provider_id,
+                    "reasoning_api": config.api,
+                    "reasoning_model": config.model,
+                }
+                if state.reasoning_field
+                else None,
             )
             yield StreamDone(attempt_id, message, attempts=attempt + 1)
             return
@@ -800,20 +827,6 @@ class OpenAICompletionsAdapter:
         if isinstance(exc, openai.APIError):
             return map_openai_error(exc)
         return error_for_exception(exc)
-
-
-def _reasoning_fields(config: ChatModelConfig) -> tuple[str, ...]:
-    """Return the reasoning delta fields to check for ``config``.
-
-    Args:
-        config: The chat model configuration.
-
-    Returns:
-        The profile's field order, or the default order without a profile.
-    """
-    if config.profile is not None:
-        return get_compat(config.profile).reasoning_fields
-    return _DEFAULT_REASONING_FIELDS
 
 
 _CHAT_ADAPTER = OpenAICompletionsAdapter()

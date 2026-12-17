@@ -10,24 +10,27 @@ covers four concerns:
 * Replay: whether reasoning text is sent back in later turns.
 
 Built-in profiles cover the legacy Qwen thinking switch, Qwen4 template
-effort, OpenAI Chat Completions effort and DeepSeek thinking mode.
+effort, OpenAI Chat Completions effort, GPT-OSS harmony effort and
+DeepSeek thinking mode.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from agent_core.ai.errors import ConfigError
 from agent_core.ai.models import SamplingConfig
-from agent_core.ai.types import RequestOptions
+from agent_core.ai.types import AssistantMessage, Message, RequestOptions
 
 __all__ = [
     "CompatProfile",
+    "DEFAULT_PROFILE",
     "ResolvedReasoning",
     "get_compat",
     "register_compat",
+    "resolve_profile",
     "resolve_reasoning",
     "resolve_sampling",
 ]
@@ -50,7 +53,9 @@ class CompatProfile:
         reasoning_fields: Response fields that may carry reasoning text,
             in order of preference.
         replay_thinking: Whether assistant history sends reasoning text back.
-        replay_field: Field used when replaying reasoning text.
+        replay_field: Fallback for histories without an original field name.
+        require_reasoning_content: Send an empty reasoning_content when absent.
+        replay_target: Provider, protocol and backend model for same-model replay.
         finalize_body: Optional protocol-specific validation and defaults
             applied to the merged request before sending.
     """
@@ -59,14 +64,52 @@ class CompatProfile:
     reasoning_body: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     default_sampling: Mapping[str | None, SamplingConfig] = field(default_factory=dict)
     supports_budget: bool = False
-    reasoning_fields: tuple[str, ...] = ("reasoning_content", "reasoning")
-    replay_thinking: bool = False
+    reasoning_fields: tuple[str, ...] = (
+        "reasoning_content",
+        "reasoning",
+        "reasoning_text",
+    )
+    replay_thinking: bool = True
     replay_field: str = "reasoning_content"
     finalize_body: Callable[[dict[str, Any]], None] | None = None
+    require_reasoning_content: bool = False
+    replay_target: tuple[str | None, str, str] | None = None
 
     def levels(self) -> frozenset[str]:
         """Reasoning levels this profile can express."""
         return frozenset(self.reasoning_body)
+
+    def project_thinking(self, messages: list[Message]) -> list[Message]:
+        """Select reasoning for the wire and token estimates without mutating history."""
+        projected = messages
+        for index, message in enumerate(messages):
+            if not isinstance(message, AssistantMessage) or not message.thinking:
+                continue
+            if (
+                self.replay_thinking
+                and message.thinking.strip()
+                and self._same_model(message)
+            ):
+                continue
+            if projected is messages:
+                projected = messages.copy()
+            projected[index] = replace(message, thinking=None)
+        return projected
+
+    def _same_model(self, message: AssistantMessage) -> bool:
+        # Old and manually constructed messages carry no source metadata.
+        data = message.provider_data or {}
+        if self.replay_target is None or "reasoning_model" not in data:
+            return True
+        provider, api, model = self.replay_target
+        return (
+            (provider is None or data.get("reasoning_provider") == provider)
+            and data.get("reasoning_api") == api
+            and data["reasoning_model"] == model
+        )
+
+
+DEFAULT_PROFILE = CompatProfile(id="plain")
 
 
 def register_compat(profile: CompatProfile) -> None:
@@ -93,6 +136,23 @@ def get_compat(profile_id: str) -> CompatProfile:
         raise ConfigError(
             f"Unknown compat profile '{profile_id}'. Registered: {known}"
         ) from None
+
+
+def resolve_profile(
+    config: object | None, *, provider_id: str | None = None
+) -> CompatProfile:
+    """Resolve a model's replay override without modifying the shared profile."""
+    profile_id = getattr(config, "profile", None)
+    profile = get_compat(profile_id) if profile_id is not None else DEFAULT_PROFILE
+    replay = getattr(config, "replay_thinking", None)
+    api = getattr(config, "api", None)
+    model = getattr(config, "model", None)
+    target = (provider_id, api, model) if api and model else None
+    return replace(
+        profile,
+        replay_thinking=profile.replay_thinking if replay is None else replay,
+        replay_target=target,
+    )
 
 
 @dataclass(frozen=True)

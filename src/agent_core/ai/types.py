@@ -374,9 +374,9 @@ class AssistantMessage:
         stop_reason: Why the response ended; ``None`` while still streaming.
         usage: Token usage reported for this response.
         response_id: Provider response id, if any.
-        provider_data: Opaque string state that must be replayed on later
-            turns (for example a reasoning signature). Only valid for the
-            compat profile and model that produced it.
+        provider_data: Adapter metadata such as the original reasoning field
+            and its provider, API and backend model. Preserve it with history
+            so the adapter can isolate reasoning when the model changes.
     """
 
     content: str = ""

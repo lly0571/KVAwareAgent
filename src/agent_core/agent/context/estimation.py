@@ -85,13 +85,13 @@ class TokenEstimator(Protocol):
     """Estimates model input tokens for a context or one message."""
 
     def estimate_context(
-        self, context: Context, *, replay_thinking: bool = False
+        self, context: Context, *, replay_thinking: bool = True
     ) -> int:
         """Estimate the complete input tokens of ``context``."""
         ...
 
     def estimate_message(
-        self, message: Message, *, replay_thinking: bool = False
+        self, message: Message, *, replay_thinking: bool = True
     ) -> int:
         """Estimate the incremental input tokens of one appended message."""
         ...
@@ -239,7 +239,7 @@ class HeuristicTokenEstimator:
         return total
 
     def estimate_message(
-        self, message: Message, *, replay_thinking: bool = False
+        self, message: Message, *, replay_thinking: bool = True
     ) -> int:
         """Estimate one message using the wire content it replays.
 
@@ -324,7 +324,7 @@ class HeuristicTokenEstimator:
         return total
 
     def estimate_messages(
-        self, messages: Sequence[Message], *, replay_thinking: bool = False
+        self, messages: Sequence[Message], *, replay_thinking: bool = True
     ) -> int:
         """Estimate an appended message sequence, including batch overhead.
 
@@ -334,7 +334,7 @@ class HeuristicTokenEstimator:
         return self._estimate_sequence(messages, replay_thinking=replay_thinking)
 
     def estimate_context(
-        self, context: Context, *, replay_thinking: bool = False
+        self, context: Context, *, replay_thinking: bool = True
     ) -> int:
         """Estimate system prompt, tool schemas, messages and framing."""
         total = _REQUEST_OVERHEAD

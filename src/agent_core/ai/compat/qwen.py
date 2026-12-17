@@ -11,6 +11,14 @@ from agent_core.ai.compat import CompatProfile, register_compat
 from agent_core.ai.errors import ConfigError
 from agent_core.ai.models import SamplingConfig
 
+
+def _preserve_thinking(body: dict[str, Any]) -> None:
+    """Keep explicit template overrides when enabling multi-turn replay."""
+    template = body.get("chat_template_kwargs")
+    if isinstance(template, dict):
+        template.setdefault("preserve_thinking", True)
+
+
 QWEN_THINKING_TOGGLE = CompatProfile(
     id="qwen-thinking-toggle",
     reasoning_body={
@@ -21,8 +29,7 @@ QWEN_THINKING_TOGGLE = CompatProfile(
         "on": SamplingConfig(temperature=0.6, top_p=0.95, top_k=20),
         "off": SamplingConfig(temperature=0.7, top_p=0.8, top_k=20),
     },
-    reasoning_fields=("reasoning", "reasoning_content"),
-    replay_thinking=False,
+    finalize_body=_preserve_thinking,
 )
 
 register_compat(QWEN_THINKING_TOGGLE)
@@ -39,6 +46,7 @@ def _finalize_qwen4(body: dict[str, Any]) -> None:
     template = body.get("chat_template_kwargs", {})
     if not isinstance(template, dict):
         raise ConfigError("chat_template_kwargs must be an object")
+    _preserve_thinking(body)
     if "reasoning_effort" not in template:
         return
     effort = template["reasoning_effort"]
@@ -64,7 +72,6 @@ QWEN4_REASONING_EFFORT = CompatProfile(
         "high": _THINKING,
         "xhigh": _THINKING,
     },
-    reasoning_fields=("reasoning_content", "reasoning"),
     finalize_body=_finalize_qwen4,
 )
 

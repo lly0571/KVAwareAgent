@@ -64,8 +64,7 @@ DEEPSEEK_REASONING_EFFORT = CompatProfile(
         level: {"reasoning_effort": effort}
         for level, effort in _DEEPSEEK_EFFORTS.items()
     },
-    reasoning_fields=("reasoning_content",),
-    replay_thinking=True,
+    require_reasoning_content=True,
     replay_field="reasoning_content",
     finalize_body=_finalize_deepseek,
 )
